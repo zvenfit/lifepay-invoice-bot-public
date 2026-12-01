@@ -1,0 +1,168 @@
+"""Private Cloud Functions entry point for Telegram updates and scheduled reads."""
+from base64 import b64decode
+import json
+import logging
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+
+from billing import Billing
+from chat import Chat
+from cloud_state import MAX_ARCHIVE, StateUnavailable, restore_pair, snapshot_pair, ydb_state
+from lifepay import LifePay
+from ops import DATABASES, invalidate_telegram_actions, verify_databases
+from pilot import Config, bind_accounts, bind_transport, verify_existing_pair
+from telegram_bot import TelegramBot, private_event, update_number
+from telegram_transport import TelegramAPI, TelegramAPIError
+
+TIMER = "yandex.cloud.events.serverless.triggers.TimerMessage"
+
+
+def classify(event):
+    if not isinstance(event, dict):
+        raise ValueError("Некорректное событие")
+    operation = event.get("operation")
+    if operation in ("initialize", "health") and event.keys() <= (
+            {"operation", "expected_version", "snapshot"} if operation == "initialize"
+            else {"operation", "expected_version"}):
+        return operation
+    messages = event.get("messages")
+    if (isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict)
+            and isinstance(messages[0].get("event_metadata"), dict)
+            and messages[0]["event_metadata"].get("event_type") == TIMER):
+        return "timer"
+    if update_number(event) is not None:
+        return "telegram" if private_event(event) else "ignore"
+    raise ValueError("Неизвестный тип события")
+
+
+def run(event, operation, state, settings, api, provider, *, login, clock=time.time):
+    if operation == "ignore":
+        return {"ok": True}
+    initialize = operation == "initialize"
+    importing = initialize and "snapshot" in event
+    deadline = time.monotonic() + 38
+    with TemporaryDirectory(prefix="zvenfit-function-") as temporary:
+        directory = Path(temporary)
+        config = Config.parse({**settings, "data_dir": str(directory)}, directory)
+        checking_approval = operation == "health" and config.approved_issue is not None
+        if checking_approval and config.approved_issue.is_expired(clock()):
+            raise ValueError("Срок согласованной выдачи истёк")
+        if initialize and (not config.issuance_paused or config.approved_issue is not None):
+            raise ValueError("Инициализация требует паузы выдачи и отсутствия одноразового разрешения")
+        if initialize:
+            state.create_schema()
+        with state.lease(initialize=initialize) as (holder, data):
+            needs_seed = initialize and not data
+            if importing:
+                if data:
+                    raise StateUnavailable("Существующее состояние YDB уже инициализировано")
+                encoded = event["snapshot"]
+                if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_ARCHIVE + 2) // 3):
+                    raise ValueError("Некорректный размер снимка для импорта")
+                data = b64decode(encoded, validate=True)
+                if not data:
+                    raise ValueError("Снимок для импорта пуст")
+                restore_pair(directory, data)
+                verify_databases(directory, "pilot")
+            elif data:
+                restore_pair(directory, data)
+
+            bills, telegram = (directory / name for name in DATABASES)
+            if data:
+                verify_existing_pair(bills, telegram, "pilot", config.staff.trainer, login, api.bot_id)
+            elif not initialize:
+                raise StateUnavailable("Рабочее состояние YDB не инициализировано")
+
+            def checkpoint():
+                state.save(holder, snapshot_pair(directory))
+
+            def before_effect():
+                checkpoint()
+                if time.monotonic() >= deadline:
+                    raise StateUnavailable("Истекло время подготовки внешнего запроса")
+
+            billing = Billing(bills, config.ttl, clock=clock, provider=provider, staff=config.staff,
+                              transaction_history=config.transaction_history, issuance_paused=config.issuance_paused,
+                              approved_issue=config.approved_issue, before_create=before_effect, invoice=config.invoice)
+            if checking_approval:
+                if billing.approved_issue is None:
+                    raise ValueError("Условия согласованного счёта расходятся с сохранёнными")
+                if not billing.issuer_status(billing.approved_issue.issuer_id):
+                    raise ValueError("Для согласованного счёта у сотрудника нет права выдачи")
+            if not data:
+                instance = bind_accounts(bills, login, api.bot_id)
+                bind_transport(telegram, instance)
+            if importing:
+                invalidate_telegram_actions(telegram)
+            bot = TelegramBot(Chat(billing), CheckpointedTelegram(api, before_effect), telegram, clock=clock)
+            provider_answered = None
+            if operation == "telegram":
+                try:
+                    bot.process_update(event)
+                except TelegramAPIError:
+                    # Explicit refusals can put a claimed reply back in the queue.
+                    checkpoint()
+                    raise
+            elif operation == "timer":
+                provider_answered = billing.sync(stop_requested=lambda: time.monotonic() >= deadline)
+            if needs_seed or operation in ("telegram", "timer") or (checking_approval and billing.approval_added):
+                checkpoint()
+    if provider_answered is False:
+        raise StateUnavailable("LIFE PAY не вернул корректных статусов")
+    if checking_approval and config.approved_issue.is_expired(clock()):
+        raise ValueError("Срок согласованной выдачи истёк")
+    return {"ok": True, "operation": operation, "release": os.environ.get("ZVENFIT_RELEASE_SHA", "local")}
+
+
+class CheckpointedTelegram:
+    def __init__(self, api, before_effect):
+        self.api, self.bot_id = api, api.bot_id
+        self.before_effect = before_effect
+
+    def call(self, method, params):
+        if method in ("sendMessage", "editMessageText"):
+            self.before_effect()
+        return self.api.call(method, params)
+
+
+def handler(event, context):
+    try:
+        operation = classify(event)
+        if operation == "ignore":
+            return {"ok": True}
+        version = None
+        if operation in ("health", "initialize"):
+            version = getattr(context, "function_version", None)
+            if not isinstance(version, str) or not version or event.get("expected_version") != version:
+                raise ValueError("Вызов направлен не в согласованную версию функции")
+        settings = json.loads(os.environ["ZVENFIT_CLOUD_CONFIG"])
+        if not isinstance(settings, dict) or "data_dir" in settings:
+            raise ValueError("Некорректная настройка облачного запуска")
+        if settings.get("invoice") is None:
+            raise ValueError("Для рабочих счетов укажите прайс и назначение платежа в настройке invoice")
+        mode = os.environ.get("ZVENFIT_ISSUANCE_MODE", "paused")
+        if mode == "paused":
+            settings["issuance_paused"] = True
+            settings["approved_issue"] = None
+        elif mode == "one-time":
+            approval = settings.get("approved_issue")
+            if (settings.get("issuance_paused") is not True or not isinstance(approval, dict)
+                    or not approval.get("expires_at")):
+                raise ValueError("Одноразовой выдаче нужны общая пауза и согласование со сроком")
+        elif (mode != "open" or settings.get("issuance_paused") is not False
+              or settings.get("approved_issue") is not None):
+            raise ValueError("Рабочей выдаче нужно явное снятие паузы в конфигурации")
+        api = TelegramAPI(os.environ["ZVENFIT_TELEGRAM_BOT_TOKEN"])
+        login = os.environ["ZVENFIT_LIFEPAY_LOGIN"].strip()
+        provider = LifePay(login, os.environ["ZVENFIT_LIFEPAY_API_KEY"].strip())
+        result = run(event, operation, ydb_state(), settings, api, provider, login=login)
+        if version is not None:
+            result.update(issuance_mode=mode, release_ref=os.environ.get("ZVENFIT_RELEASE_REF"),
+                          function_version=version)
+        return result
+    except Exception as error:
+        # SDK and malformed events can contain credentials or user data.
+        logging.error("Сбой облачного вызова. Категория: %s", type(error).__name__)
+        raise RuntimeError("Облачный вызов не завершён") from None

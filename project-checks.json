@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "name": "offline-acceptance",
+      "command": ["python3", "-B", "scripts/check.py"],
+      "mode": "writes",
+      "requires_network": false,
+      "timeout_seconds": 120
+    }
+  ]
+}

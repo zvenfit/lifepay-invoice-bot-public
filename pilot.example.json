@@ -1,0 +1,13 @@
+{
+  "trainer_id": null,
+  "owner_id": null,
+  "manager_id": null,
+  "trainer_name": "Тренер",
+  "trainer_report_name": "тренера",
+  "invoice": null,
+  "data_dir": "./pilot-data",
+  "ttl_minutes": 60,
+  "transaction_history": false,
+  "issuance_paused": false,
+  "approved_issue": null
+}

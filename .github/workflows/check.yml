@@ -1,0 +1,71 @@
+name: Offline acceptance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-acceptance-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run offline acceptance
+        run: python3 -B scripts/check.py
+      - name: Build Cloud Functions package locally
+        run: python3 -B scripts/cloud_package.py "$RUNNER_TEMP/invoice-function.zip"
+
+  cloud-state:
+    name: YDB acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      ydb:
+        image: ghcr.io/ydb-platform/local-ydb@sha256:42c605e4a8ad4454dc48f995002a322839c1f37ebab898d8b55233a60b0208e8
+        options: --hostname localhost
+        env:
+          YDB_USE_IN_MEMORY_PDISKS: "true"
+          YDB_GRPC_ENABLE_TLS: "false"
+        ports: ["127.0.0.1:2136:2136"]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Install the cloud runtime dependencies
+        run: python3 -m pip install -r cloud-requirements.txt
+      - name: Check transactional state with a local YDB
+        run: python3 -B scripts/check_cloud_ydb.py
+
+  result:
+    name: Offline acceptance passed
+    needs: [acceptance, cloud-state]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require Python and YDB checks to pass
+        env:
+          ACCEPTANCE_RESULT: ${{ needs.acceptance.result }}
+          CLOUD_RESULT: ${{ needs.cloud-state.result }}
+        run: test "$ACCEPTANCE_RESULT" = success && test "$CLOUD_RESULT" = success

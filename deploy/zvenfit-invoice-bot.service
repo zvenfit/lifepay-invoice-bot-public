@@ -1,0 +1,29 @@
+[Unit]
+Description=ZvenFit invoice bot
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/zvenfit-invoice-bot
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=zvenfit-invoice-bot
+Group=zvenfit-invoice-bot
+WorkingDirectory=/opt/zvenfit-invoice-bot/current
+StateDirectory=zvenfit-invoice-bot
+StateDirectoryMode=0700
+EnvironmentFile=/etc/zvenfit-invoice-bot/secrets.env
+ExecStartPre=/usr/bin/python3 -B pilot.py check --config /etc/zvenfit-invoice-bot/pilot.local.json
+ExecStart=/usr/bin/python3 -B pilot.py run --config /etc/zvenfit-invoice-bot/pilot.local.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

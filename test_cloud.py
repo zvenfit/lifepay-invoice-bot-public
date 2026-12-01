@@ -1,0 +1,558 @@
+"""Cloud invocation, durability boundaries and release packaging with synthetic data."""
+from base64 import b64encode
+from contextlib import contextmanager, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+from zipfile import ZipFile
+
+from billing import AMOUNTS, DESCRIPTION
+from cloud_function import TIMER, classify, handler, run
+from cloud_state import StateUnavailable, restore_pair, snapshot_pair
+from database import connection
+from ops import backup
+from scripts.cloud_package import MODULES, package, prepare_import, verify_version
+from scripts.deploy_cloud import DeploymentError, FUNCTIONS, publish, select_candidate
+from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
+
+
+class MemoryState:
+    def __init__(self):
+        self.data = b""
+        self.holder = None
+        self.fail_save = False
+
+    def create_schema(self):
+        pass
+
+    @contextmanager
+    def lease(self, *, initialize=False):
+        if self.holder is not None or (not initialize and not self.data):
+            raise StateUnavailable("State unavailable")
+        holder = self.holder = object()
+        try:
+            yield holder, self.data
+        finally:
+            self.holder = None
+
+    def save(self, holder, data):
+        if self.fail_save or holder is not self.holder:
+            raise StateUnavailable("Checkpoint unavailable")
+        self.data = data
+
+
+class CloudTest(unittest.TestCase):
+    def setUp(self):
+        self.state = MemoryState()
+        self.api = FakeTelegram()
+        self.provider = FakeProvider()
+        self.login = "synthetic"
+        self.settings = {"trainer_id": TRAINER, "owner_id": OWNER, "manager_id": MANAGER, "issuance_paused": True,
+                         "invoice": {"prices_rubles": list(AMOUNTS), "description": DESCRIPTION}}
+        self.update_id = 0
+        self.now = 1795948800
+
+    def invoke(self, event):
+        return run(event, classify(event), self.state, self.settings, self.api, self.provider,
+                   login=self.login, clock=lambda: self.now)
+
+    def telegram(self, actor, *, text="/start", label=None):
+        self.update_id += 1
+        user = {"id": actor, "is_bot": False}
+        message = {"message_id": 17, "chat": {"id": actor, "type": "private"}}
+        if label is None:
+            event = {"update_id": self.update_id, "message": {**message, "from": user, "text": text}}
+        else:
+            keyboard = self.api.last(actor)["reply_markup"]["inline_keyboard"]
+            token = next(button["callback_data"] for row in keyboard for button in row if button["text"] == label)
+            event = {"update_id": self.update_id, "callback_query": {
+                "id": str(self.update_id), "from": user, "data": token, "message": message,
+            }}
+        return event
+
+    def invoice_confirmation(self):
+        self.invoke({"operation": "initialize"})
+        self.settings["issuance_paused"] = False
+        self.invoke(self.telegram(TRAINER))
+        for label in ("Новый счёт", "875 ₽", "Без пометки"):
+            self.invoke(self.telegram(TRAINER, label=label))
+        return self.telegram(TRAINER, label="Получить ссылку")
+
+    def stored_attempts(self):
+        with TemporaryDirectory() as directory:
+            restore_pair(Path(directory), self.state.data)
+            with connection(Path(directory) / "billing.sqlite3") as db:
+                return [tuple(row) for row in db.execute("SELECT state,number,receipt FROM attempts ORDER BY id")]
+
+    def test_paused_initialization_and_health_without_sending_messages(self):
+        with self.assertRaises(StateUnavailable):
+            self.invoke({"operation": "health"})
+        self.invoke({"operation": "initialize"})
+        original = self.state.data
+        self.invoke({"operation": "health"})
+        self.invoke({"operation": "initialize"})
+        self.assertEqual(self.state.data, original)
+        self.assertEqual(self.api.history, [])
+        self.assertEqual(self.provider.creations, [])
+        update = self.telegram(TRAINER)
+        self.invoke(update)
+        self.invoke(update)
+        replies = [params for action, params in self.api.history if action == "sendMessage"]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("приостановлено", replies[0]["text"])
+
+    def test_partial_existing_state_fails_health_and_timer_without_saving(self):
+        self.invoke({"operation": "initialize"})
+        initialized = self.state.data
+        for name, file, statement in (
+            ("permissions", "billing.sqlite3", "DROP TABLE issuers"),
+            ("account", "billing.sqlite3", "ALTER TABLE pilot_account RENAME COLUMN fingerprint TO lost"),
+            ("updates", "telegram.sqlite3", "DROP TABLE telegram_updates"),
+            ("forms", "telegram.sqlite3", "DROP TABLE telegram_forms"),
+        ):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                root = Path(directory)
+                restore_pair(root, initialized)
+                with connection(root / file, write=True) as db:
+                    db.execute(statement)
+                incomplete = self.state.data = snapshot_pair(root)
+                with patch.object(self.state, "save", wraps=self.state.save) as save:
+                    with self.assertRaises(ValueError):
+                        self.invoke({"operation": "health"})
+                    with self.assertRaises(ValueError):
+                        self.invoke({"messages": [{"event_metadata": {"event_type": TIMER}}]})
+                save.assert_not_called()
+                self.assertEqual(self.state.data, incomplete)
+        self.assertEqual(self.api.history, [])
+        self.assertEqual(self.provider.creations, [])
+
+    def test_existing_orphaned_attempt_fails_health_without_saving(self):
+        self.invoke(self.invoice_confirmation())
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            restore_pair(root, self.state.data)
+            with connection(root / "billing.sqlite3") as db:
+                db.execute("PRAGMA foreign_keys=OFF")
+                db.execute("DELETE FROM orders")
+            incomplete = self.state.data = snapshot_pair(root)
+        with self.assertRaisesRegex(ValueError, "попытки выставления без заказов"):
+            self.invoke({"operation": "health"})
+        self.assertEqual(self.state.data, incomplete)
+
+    def test_handler_checks_release_modes_and_preserves_one_time_issuance(self):
+        self.invoke({"operation": "initialize"})
+        original = self.state.data
+        now = datetime.now(timezone.utc)
+        approval = {"reference": "fixture-approval", "issuer_id": TRAINER, "amount_rubles": 875,
+                    "expires_at": (now + timedelta(hours=1)).isoformat(timespec="seconds")}
+        paused = {**self.settings, "approved_issue": approval}
+        open_settings = {**self.settings, "issuance_paused": False}
+        expired = {**paused, "approved_issue": {**approval, "expires_at": "2000-01-01T00:00:00Z"}}
+        unauthorized = {**paused, "approved_issue": {**approval, "reference": "fixture-denied", "issuer_id": MANAGER}}
+        changed_amount = {**paused, "approved_issue": {**approval, "amount_rubles": 1475}}
+        changed_deadline = {**paused, "approved_issue": {
+            **approval, "expires_at": (now + timedelta(hours=2)).isoformat(timespec="seconds")}}
+        env = {"ZVENFIT_RELEASE_REF": "fixture-ref", "ZVENFIT_TELEGRAM_BOT_TOKEN": "fixture",
+               "ZVENFIT_LIFEPAY_LOGIN": self.login, "ZVENFIT_LIFEPAY_API_KEY": "fixture"}
+        version = SimpleNamespace(function_version="fixture-version")
+        probe = {"operation": "health", "expected_version": version.function_version}
+
+        with patch("cloud_function.ydb_state", return_value=self.state), \
+                patch("cloud_function.TelegramAPI", return_value=self.api), \
+                patch("cloud_function.LifePay", return_value=self.provider):
+            persisted = original
+            for mode, settings in ((None, open_settings), ("one-time", paused), ("open", open_settings)):
+                with self.subTest(mode=mode):
+                    mode_env = {"ZVENFIT_ISSUANCE_MODE": mode} if mode is not None else {}
+                    with patch.dict("os.environ", {**env, **mode_env, "ZVENFIT_CLOUD_CONFIG": json.dumps(settings)},
+                                    clear=True):
+                        if mode == "one-time":
+                            self.state.fail_save = True
+                            with self.assertLogs(level="ERROR"), self.assertRaisesRegex(RuntimeError, "Облачный вызов"):
+                                handler(probe, version)
+                            self.state.fail_save = False
+                            self.assertEqual(self.state.data, original)
+                        result = handler(probe, version)
+                        if mode == "one-time":
+                            persisted = self.state.data
+                            self.assertNotEqual(persisted, original)
+                            with patch.object(self.state, "save", side_effect=AssertionError("Approval already saved")):
+                                self.assertTrue(handler(probe, version)["ok"])
+                    self.assertEqual(result["issuance_mode"], mode or "paused")
+                    self.assertEqual(result["release_ref"], "fixture-ref")
+                    self.assertEqual(result["function_version"], version.function_version)
+                    self.assertEqual(self.state.data, persisted)
+
+            invalid = (("one-time", self.settings, "health"), ("one-time", expired, "health"),
+                       ("one-time", unauthorized, "health"),
+                       ("one-time", changed_amount, "health"), ("one-time", changed_deadline, "health"),
+                       ("open", self.settings, "health"), ("open", open_settings, "initialize"))
+            for mode, settings, operation in invalid:
+                with self.subTest(mode=mode, operation=operation), \
+                        patch.dict("os.environ", {**env, "ZVENFIT_ISSUANCE_MODE": mode,
+                                                  "ZVENFIT_CLOUD_CONFIG": json.dumps(settings)}, clear=True), \
+                        self.assertLogs(level="ERROR"), self.assertRaisesRegex(RuntimeError, "Облачный вызов"):
+                    handler({**probe, "operation": operation}, version)
+            self.assertEqual(self.state.data, persisted)
+            self.assertEqual(self.api.history, [])
+            self.assertEqual(self.provider.creations, [])
+
+            with patch.dict("os.environ", {**env, "ZVENFIT_CLOUD_CONFIG": json.dumps(open_settings)}, clear=True):
+                handler(self.telegram(TRAINER), None)
+                self.assertIn("приостановлено", self.api.last(TRAINER)["text"])
+            with patch.dict("os.environ", {**env, "ZVENFIT_ISSUANCE_MODE": "one-time",
+                                          "ZVENFIT_CLOUD_CONFIG": json.dumps(paused)}, clear=True):
+                handler(self.telegram(TRAINER), None)
+                handler(self.telegram(TRAINER, label="Согласованный счёт · 875 ₽"), None)
+                confirmation = self.telegram(TRAINER, label="Получить ссылку")
+                handler(confirmation, None)
+                handler({**confirmation, "update_id": confirmation["update_id"] + 1}, None)
+            self.assertEqual(len(self.provider.creations), 1)
+            self.assertEqual(self.stored_attempts(), [("waiting", "1", "pending")])
+
+    def test_probe_rejects_an_unexpected_version_before_opening_state(self):
+        context = SimpleNamespace(function_version="current-version")
+        env = {"ZVENFIT_CLOUD_CONFIG": json.dumps(self.settings), "ZVENFIT_TELEGRAM_BOT_TOKEN": "fixture",
+               "ZVENFIT_LIFEPAY_LOGIN": self.login, "ZVENFIT_LIFEPAY_API_KEY": "fixture"}
+        with patch("cloud_function.ydb_state") as state, patch("cloud_function.TelegramAPI") as telegram, \
+                patch("cloud_function.LifePay"), patch.dict("os.environ", env, clear=True):
+            for operation in ("initialize", "health"):
+                for fields in ({}, {"expected_version": "other-version"}):
+                    with self.subTest(operation=operation, fields=fields), \
+                            self.assertLogs(level="ERROR"), self.assertRaisesRegex(RuntimeError, "Облачный вызов"):
+                        handler({"operation": operation, **fields}, context)
+            state.assert_not_called()
+            telegram.assert_not_called()
+
+    def test_cloud_candidate_requires_private_invoice_settings(self):
+        context = SimpleNamespace(function_version="fixture-version")
+        settings = {key: value for key, value in self.settings.items() if key != "invoice"}
+        env = {"ZVENFIT_CLOUD_CONFIG": json.dumps(settings), "ZVENFIT_ISSUANCE_MODE": "paused"}
+        with patch.dict("os.environ", env, clear=True), patch("cloud_function.ydb_state") as state, \
+                patch("cloud_function.TelegramAPI") as telegram, self.assertLogs(level="ERROR"), \
+                self.assertRaisesRegex(RuntimeError, "Облачный вызов"):
+            handler({"operation": "health", "expected_version": context.function_version}, context)
+        state.assert_not_called()
+        telegram.assert_not_called()
+
+    def test_one_time_health_rechecks_expiry_after_checkpoint(self):
+        self.invoke({"operation": "initialize"})
+        deadline = self.now + 1
+        self.settings["approved_issue"] = {
+            "reference": "fixture-boundary", "issuer_id": TRAINER, "amount_rubles": 875,
+            "expires_at": datetime.fromtimestamp(deadline, timezone.utc).isoformat(),
+        }
+        save = self.state.save
+
+        def save_at_deadline(holder, data):
+            save(holder, data)
+            self.now = deadline
+
+        with patch.object(self.state, "save", side_effect=save_at_deadline), \
+                self.assertRaisesRegex(ValueError, "Срок согласованной выдачи истёк"):
+            self.invoke({"operation": "health"})
+        self.assertEqual(self.now, deadline)
+        self.assertEqual(self.stored_attempts(), [])
+        self.assertEqual(self.provider.creations, [])
+        self.assertEqual(self.api.history, [])
+
+    def test_failed_checkpoint_prevents_creation_and_saved_claim_survives_retry(self):
+        confirmation = self.invoice_confirmation()
+        self.state.fail_save = True
+        with self.assertRaises(StateUnavailable):
+            self.invoke(confirmation)
+        self.assertEqual(self.provider.creations, [])
+        self.assertEqual(self.stored_attempts(), [])
+        self.state.fail_save = False
+
+        def lost_process(body, claim):
+            self.assertEqual(self.stored_attempts(), [("review", None, "pending")])
+            self.provider.creations.append((body, claim))
+            raise RuntimeError("Synthetic interruption after the payment request")
+
+        with patch.object(self.provider, "create", side_effect=lost_process):
+            with self.assertRaises(RuntimeError):
+                self.invoke(confirmation)
+            self.invoke(confirmation)
+        self.assertEqual(len(self.provider.creations), 1)
+        self.assertEqual(self.stored_attempts(), [("review", None, "pending")])
+
+    def test_timer_reads_status_and_admin_marks_receipt_manually(self):
+        self.invoke(self.invoice_confirmation())
+        self.provider.paid.add("1")
+        self.now += 60
+        self.invoke({"messages": [{"event_metadata": {"event_type": TIMER}}]})
+        self.assertEqual(self.stored_attempts(), [("paid", "1", "pending")])
+        self.settings["issuance_paused"] = True
+        self.invoke(self.telegram(OWNER))
+        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        keyboard = self.api.last(OWNER)["reply_markup"]["inline_keyboard"]
+        paid = next(button["text"] for row in keyboard for button in row if "Счёт №1" in button["text"])
+        self.invoke(self.telegram(OWNER, label=paid))
+        self.invoke(self.telegram(OWNER, label="Чек сверен"))
+        self.assertEqual(self.stored_attempts(), [("paid", "1", "manual_ok")])
+        self.invoke(self.telegram(MANAGER))
+        self.invoke(self.telegram(MANAGER, label="Отчёт за месяц"))
+        self.assertIn("875 ₽", self.api.last(MANAGER)["text"])
+
+    def test_one_time_approval_expiring_during_checkpoint_never_reaches_life_pay(self):
+        self.invoke({"operation": "initialize"})
+        deadline = self.now + 1
+        self.settings["approved_issue"] = {
+            "reference": "one-approved", "issuer_id": TRAINER, "amount_rubles": 875,
+            "expires_at": datetime.fromtimestamp(deadline, timezone.utc).isoformat(),
+        }
+        self.invoke(self.telegram(TRAINER))
+        self.invoke(self.telegram(TRAINER, label="Согласованный счёт · 875 ₽"))
+        save = self.state.save
+
+        def slow_checkpoint(holder, snapshot):
+            save(holder, snapshot)
+            self.now = deadline
+
+        with patch.object(self.state, "save", side_effect=slow_checkpoint):
+            self.invoke(self.telegram(TRAINER, label="Получить ссылку"))
+        self.assertEqual(self.provider.creations, [])
+        self.assertEqual(self.stored_attempts(), [("review", None, "pending")])
+
+    def test_import_can_seed_an_empty_store_and_cannot_overwrite_live_data(self):
+        self.invoke(self.invoice_confirmation())
+        self.settings["issuance_paused"] = True
+        encoded = b64encode(self.state.data).decode()
+        self.state = MemoryState()
+        event = {"operation": "initialize", "snapshot": encoded}
+        self.invoke(event)
+        self.assertEqual(self.stored_attempts(), [("waiting", "1", "pending")])
+        with self.assertRaisesRegex(StateUnavailable, "уже инициализировано"):
+            self.invoke(event)
+        self.login = "unrelated-account"
+        with self.assertRaisesRegex(ValueError, "одному экземпляру, боту и кабинету"):
+            self.invoke({"operation": "health"})
+
+    def test_imported_confirmation_cannot_issue_again_after_cutover(self):
+        confirmation = self.invoice_confirmation()
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            source = base / "source"
+            source.mkdir()
+            restore_pair(source, self.state.data)
+            saved = base / "snapshot"
+            backup(source, saved, "pilot")
+            self.invoke(confirmation)
+            self.assertEqual(len(self.provider.creations), 1)
+
+            payload = base / "payload.json"
+            version = SimpleNamespace(function_version="import-version")
+            reference = "a" * 32
+            proof = f"{reference}." + sha256(f"{reference}:{version.function_version}".encode()).hexdigest()
+            with self.assertRaisesRegex(ValueError, "ID версии не совпадает"):
+                prepare_import(base / "unread-snapshot", payload, expected_version="retagged-version", version_proof=proof)
+            self.assertFalse(payload.exists())
+            prepare_import(saved, payload, expected_version=version.function_version, version_proof=proof)
+            event = json.loads(payload.read_text())
+            self.assertEqual(event["expected_version"], version.function_version)
+            self.state = MemoryState()
+            env = {"ZVENFIT_CLOUD_CONFIG": json.dumps(self.settings), "ZVENFIT_TELEGRAM_BOT_TOKEN": "fixture",
+                   "ZVENFIT_LIFEPAY_LOGIN": self.login, "ZVENFIT_LIFEPAY_API_KEY": "fixture"}
+            with patch("cloud_function.ydb_state", return_value=self.state), \
+                    patch("cloud_function.TelegramAPI", return_value=self.api), \
+                    patch("cloud_function.LifePay", return_value=self.provider), \
+                    patch.dict("os.environ", env, clear=True):
+                self.assertTrue(handler(event, version)["ok"])
+                migrated = base / "migrated"
+                migrated.mkdir()
+                restore_pair(migrated, self.state.data)
+                with connection(migrated / "telegram.sqlite3") as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM telegram_buttons").fetchone()[0], 0)
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM telegram_forms").fetchone()[0], 0)
+                    self.assertGreater(db.execute("SELECT COUNT(*) FROM telegram_updates").fetchone()[0], 0)
+                    self.assertEqual(db.execute("SELECT COUNT(reply) FROM telegram_updates").fetchone()[0], 0)
+                with patch.dict("os.environ", {"ZVENFIT_ISSUANCE_MODE": "open"}):
+                    handler(confirmation, version)
+            self.assertEqual(len(self.provider.creations), 1)
+            self.assertEqual(self.stored_attempts(), [])
+
+    def test_artifact_contains_only_release_sources_and_dependencies(self):
+        with TemporaryDirectory() as directory:
+            first, second = (Path(directory) / name for name in ("one.zip", "two.zip"))
+            package(first)
+            package(second)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            with ZipFile(first) as archive:
+                self.assertEqual(set(archive.namelist()), {"requirements.txt", *(m + ".py" for m in MODULES)})
+                self.assertIn(b"ydb", archive.read("requirements.txt"))
+
+    def test_publishing_creates_a_separate_paused_candidate_and_probes_that_version(self):
+        sha = "a" * 40
+        secrets = {
+            "ZVENFIT_CLOUD_CONFIG": "fixture-config", "ZVENFIT_TELEGRAM_BOT_TOKEN": "fixture-bot",
+            "ZVENFIT_LIFEPAY_LOGIN": "fixture-login", "ZVENFIT_LIFEPAY_API_KEY": "fixture-api-key",
+        }
+        env = {
+            **secrets, "GITHUB_RUN_ID": "12345",
+            "YC_FOLDER_ID": "fixture-folder", "YC_RUNTIME_SA_ID": "fixture-sa",
+            "YC_YDB_ENDPOINT": "grpcs://example.invalid:2135", "YC_YDB_DATABASE": "/fixture",
+        }
+        posted = []
+        functions = {}
+        versions = {}
+        probe_overrides = {}
+        function_count = 0
+
+        def api(url, *, token, payload=None, **options):
+            nonlocal function_count
+            if payload is not None:
+                posted.append((url, payload))
+            query = parse_qs(urlsplit(url).query)
+            if url.startswith(f"{FUNCTIONS}/functions?"):
+                self.assertEqual(query["folderId"], ["fixture-folder"])
+                entries = list(functions.values())
+                if query.get("pageToken") == ["next"]:
+                    return {"functions": entries[1:]}
+                return {"functions": entries[:1] + [{"name": "unrelated-function"}], "nextPageToken": "next"}
+            if url == f"{FUNCTIONS}/functions":
+                function_count += 1
+                function = {"id": f"fixture-function-{function_count}",
+                            "name": payload["name"], "description": payload["description"],
+                            "status": "ACTIVE", "labels": payload["labels"]}
+                functions[payload["name"]] = function
+                return {"done": True, "response": function}
+            if ":listAccessBindings?" in url or url.startswith(f"{FUNCTIONS}/versions?"):
+                return {}
+            if url.startswith(f"{FUNCTIONS}/versions:byTag?"):
+                version = versions.get(query["functionId"][0])
+                return version if version is not None and query["tag"][0] in version["tags"] else None
+            if url == f"{FUNCTIONS}/versions":
+                version = {"id": f"fixture-version-{function_count}",
+                           "functionId": payload["functionId"], "status": "ACTIVE",
+                           "description": payload["description"], "environment": payload["environment"], "tags": payload["tag"]}
+                versions[payload["functionId"]] = version
+                return {"done": True, "response": version}
+            version = versions[urlsplit(url).path.lstrip("/")]
+            self.assertEqual(query, {"tag": version["tags"], "integration": ["raw"]})
+            self.assertEqual(payload["expected_version"], version["id"])
+            return {"ok": True, "release": sha, "operation": "health",
+                    "function_version": version["id"], "release_ref": version["environment"]["ZVENFIT_RELEASE_REF"],
+                    "issuance_mode": version["environment"]["ZVENFIT_ISSUANCE_MODE"], **probe_overrides}
+
+        with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.request", side_effect=api), \
+                redirect_stdout(StringIO()) as output:
+            publish(sha, b"synthetic package", "fixture", initialize=False)
+            publish(sha, b"synthetic package", "fixture", initialize=False)
+            self.assertEqual(len(posted), 4)
+            with patch.dict("os.environ", {"ZVENFIT_LIFEPAY_API_KEY": "rotated-api-key"}):
+                publish(sha, b"synthetic package", "fixture", initialize=False)
+                with patch.dict("os.environ", {"GITHUB_RUN_ID": "12346"}):
+                    publish(sha, b"synthetic package", "fixture", initialize=False)
+            with patch.dict("os.environ", {"ZVENFIT_LIFEPAY_API_KEY": ""}):
+                with self.assertRaisesRegex(DeploymentError, "секреты окружения production"):
+                    publish(sha, b"synthetic package", "fixture", initialize=False)
+        self.assertEqual(len(posted), 8)
+        version = posted[1][1]
+        self.assertEqual(version["environment"]["ZVENFIT_ISSUANCE_MODE"], "paused")
+        first_ref = posted[0][1]["labels"]["release-ref"]
+        rotated_ref = posted[4][1]["labels"]["release-ref"]
+        self.assertNotEqual(first_ref, rotated_ref)
+        self.assertEqual(version["tag"], [f"release-{first_ref}"])
+        self.assertEqual(posted[5][1]["tag"], [f"release-{rotated_ref}"])
+        self.assertEqual(version["environment"]["ZVENFIT_RELEASE_REF"], first_ref)
+        self.assertEqual(output.getvalue().count(first_ref), 2)
+        self.assertEqual(output.getvalue().count(rotated_ref), 2)
+        first_proof = f"{first_ref}." + sha256(f"{first_ref}:fixture-version-1".encode()).hexdigest()
+        self.assertEqual(output.getvalue().count(first_proof), 2)
+        self.assertEqual(verify_version("fixture-version-1", first_proof), ("fixture-version-1", f"release-{first_ref}"))
+        self.assertNotIn("secrets", version)
+        for key, value in secrets.items():
+            self.assertEqual(version["environment"][key], value)
+            self.assertNotIn(value, repr(posted[0][1]) + output.getvalue())
+        self.assertEqual(posted[2][1], {"operation": "health", "expected_version": "fixture-version-1"})
+        self.assertEqual(posted[4][1]["name"], posted[0][1]["name"] + "-1")
+        self.assertEqual(posted[4][1]["description"], posted[0][1]["description"])
+        self.assertEqual(versions["fixture-function-2"]["environment"]["ZVENFIT_LIFEPAY_API_KEY"], "rotated-api-key")
+        self.assertIn("/fixture-function-2?", posted[7][0])
+        for value in (*env.values(), "rotated-api-key", "fixture-function-2", "fixture-version-1", *functions):
+            self.assertNotIn(value, output.getvalue())
+
+        with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.request", side_effect=api), \
+                redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(DeploymentError, "Инициализация доступна только"):
+                publish(sha, b"synthetic package", "fixture", initialize=True, issuance_mode="open")
+            self.assertEqual(len(posted), 8)
+            publish(sha, b"synthetic package", "fixture", initialize=False, issuance_mode="open")
+            open_env = versions["fixture-function-3"]["environment"]
+            self.assertEqual(open_env["ZVENFIT_ISSUANCE_MODE"], "open")
+            self.assertNotIn(open_env["ZVENFIT_RELEASE_REF"], (first_ref, rotated_ref))
+            for field, value in (("release_ref", first_ref), ("function_version", "fixture-version-1")):
+                probe_overrides[field] = value
+                with self.assertRaisesRegex(DeploymentError, "готовность точной версии"):
+                    publish(sha, b"synthetic package", "fixture", initialize=False, issuance_mode="open")
+                probe_overrides.clear()
+        self.assertEqual(len(functions), 3)
+
+        base_name = posted[0][1]["name"]
+        with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.request", side_effect=api), \
+                redirect_stdout(StringIO()):
+            writes_before_recheck = len(posted)
+            publish(sha, b"synthetic package", "fixture", initialize=False, version_proof=first_proof)
+            self.assertEqual(len(posted), writes_before_recheck + 1)
+            versions["fixture-function-1"]["id"] = "fixture-moved-tag"
+            with self.assertRaisesRegex(DeploymentError, "не совпадает с согласованным version-proof"):
+                publish(sha, b"synthetic package", "fixture", initialize=False, version_proof=first_proof)
+            del functions[base_name]
+            del versions["fixture-function-1"]
+            with self.assertRaisesRegex(DeploymentError, "недоступна для проверки"):
+                publish(sha, b"synthetic package", "fixture", initialize=False, version_proof=first_proof)
+            self.assertEqual(len(posted), writes_before_recheck + 1)
+        with patch.dict("os.environ", {**env, "ZVENFIT_LIFEPAY_API_KEY": "new-replacement-key"}, clear=True), \
+                patch("scripts.deploy_cloud.request", side_effect=api), redirect_stdout(StringIO()):
+            publish(sha, b"synthetic package", "fixture", initialize=False)
+        self.assertEqual(functions[base_name]["id"], "fixture-function-4")
+        self.assertNotEqual(functions[base_name]["labels"]["release-ref"], first_ref)
+
+    def test_recovery_skips_failed_function_and_function_with_version_under_another_tag(self):
+        name = "fixture-release"
+        functions = []
+        for suffix, status in enumerate(("ERROR", "ACTIVE", "ACTIVE")):
+            function_name = f"{name}-{suffix}" if suffix else name
+            functions.append((suffix, {"id": f"fixture-{suffix}", "name": function_name, "status": status,
+                                       "description": "fixture", "labels": {"release-ref": str(suffix) * 32}}))
+        functions[0][1].pop("description")
+        creating_on_second_page = False
+
+        def api(url, **options):
+            query = parse_qs(urlsplit(url).query)
+            if ":listAccessBindings?" in url:
+                self.assertNotIn("/fixture-0", url)
+                return {}
+            if "/versions:byTag?" in url:
+                return None
+            self.assertIn("/versions?", url)
+            if query["functionId"] != ["fixture-1"]:
+                return {"versions": []}
+            if query.get("pageToken") == ["next"]:
+                return {"versions": [{"status": "CREATING"}]}
+            response = {"versions": [{"status": "ACTIVE", "tags": ["$latest"]}]}
+            if creating_on_second_page:
+                response["nextPageToken"] = "next"
+            return response
+
+        with patch("scripts.deploy_cloud.release_functions", return_value=functions), \
+                patch("scripts.deploy_cloud.request", side_effect=api):
+            self.assertEqual(select_candidate("fixture", name, "fixture", {}, "token"),
+                             (name + "-2", "fixture-2", None, "2" * 32))
+            functions.pop()
+            self.assertEqual(select_candidate("fixture", name, "fixture", {}, "token"), (name + "-2", None, None, None))
+            creating_on_second_page = True
+            with self.assertRaisesRegex(DeploymentError, "ещё создаётся"):
+                select_candidate("fixture", name, "fixture", {}, "token")
+            creating_on_second_page = False
+            functions[0][1]["status"] = "CREATING"
+            with self.assertRaisesRegex(DeploymentError, "ещё создаётся"):
+                select_candidate("fixture", name, "fixture", {}, "token")

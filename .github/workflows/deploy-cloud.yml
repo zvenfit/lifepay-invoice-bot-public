@@ -1,0 +1,84 @@
+name: Publish Cloud Functions candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Exact checked commit at the tip of main
+        required: true
+        type: string
+      initialize_state:
+        description: Initialize the confirmed empty YDB on first deployment
+        default: false
+        type: boolean
+      issuance_mode:
+        description: Use paused unless a separate issuance release was approved
+        type: choice
+        default: paused
+        required: true
+        options: [paused, one-time, open]
+      version_proof:
+        description: Original version proof for verification after import or before cutover
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: zvenfit-invoice-production
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      RELEASE_SHA: ${{ inputs.release_sha }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Package function sources
+        run: python3 -B scripts/cloud_package.py "$RUNNER_TEMP/invoice-function.zip"
+      - name: Publish and probe the private candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INITIALIZE_STATE: ${{ inputs.initialize_state }}
+          ISSUANCE_MODE: ${{ inputs.issuance_mode }}
+          VERSION_PROOF: ${{ inputs.version_proof }}
+          YC_DEPLOY_SA_ID: ${{ secrets.YC_DEPLOY_SA_ID }}
+          YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
+          YC_RUNTIME_SA_ID: ${{ secrets.YC_RUNTIME_SA_ID }}
+          YC_YDB_ENDPOINT: ${{ secrets.YC_YDB_ENDPOINT }}
+          YC_YDB_DATABASE: ${{ secrets.YC_YDB_DATABASE }}
+          ZVENFIT_CLOUD_CONFIG: ${{ secrets.ZVENFIT_CLOUD_CONFIG }}
+          ZVENFIT_TELEGRAM_BOT_TOKEN: ${{ secrets.ZVENFIT_TELEGRAM_BOT_TOKEN }}
+          ZVENFIT_LIFEPAY_LOGIN: ${{ secrets.ZVENFIT_LIFEPAY_LOGIN }}
+          ZVENFIT_LIFEPAY_API_KEY: ${{ secrets.ZVENFIT_LIFEPAY_API_KEY }}
+        run: |
+          if [[ "$RELEASE_SHA" != "$GITHUB_SHA" ]]; then
+            echo 'Release SHA does not match the dispatch commit.' >&2
+            exit 1
+          fi
+          test "$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs" \
+            -f branch=main -f event=push -f status=success -f head_sha="$RELEASE_SHA" \
+            --jq '.total_count > 0')" = true
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$RELEASE_SHA" != "$main_sha" ]]; then
+            echo 'The tip of main has changed. Dispatch the current checked commit.' >&2
+            exit 1
+          fi
+          args=()
+          if [[ "$INITIALIZE_STATE" == true ]]; then
+            args+=(--initialize)
+          fi
+          unset GH_TOKEN
+          python3 -B scripts/deploy_cloud.py "$RUNNER_TEMP/invoice-function.zip" \
+            --issuance-mode "$ISSUANCE_MODE" --version-proof "$VERSION_PROOF" "${args[@]}"

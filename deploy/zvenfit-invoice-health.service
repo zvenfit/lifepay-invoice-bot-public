@@ -1,0 +1,15 @@
+[Unit]
+Description=ZvenFit invoice bot health check
+
+[Service]
+Type=oneshot
+User=zvenfit-invoice-bot
+Group=zvenfit-invoice-bot
+WorkingDirectory=/opt/zvenfit-invoice-bot/current
+ExecStart=/usr/bin/python3 -B ops.py health --config /etc/zvenfit-invoice-bot/pilot.local.json
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/zvenfit-invoice-bot
