@@ -1,22 +1,27 @@
 """Publish and probe an immutable, private Cloud Functions release from GitHub Actions."""
 import argparse
 from base64 import b64encode
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 FUNCTIONS = "https://serverless-functions.api.cloud.yandex.net/functions/v1"
 OPERATIONS = "https://operation.api.cloud.yandex.net/operations"
 RUNTIME_SECRET_KEYS = ("ZVENFIT_CLOUD_CONFIG", "ZVENFIT_TELEGRAM_BOT_TOKEN",
                        "ZVENFIT_LIFEPAY_LOGIN", "ZVENFIT_LIFEPAY_API_KEY")
 ISSUANCE_MODES = ("paused", "one-time", "open")
+THROTTLE_DELAYS = (2, 5)
+MAX_THROTTLE_DELAY = 30
 
 
 class DeploymentError(RuntimeError):
@@ -28,8 +33,25 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request(url, *, token=None, payload=None, form=None, missing_ok=False, timeout=30):
+def throttle_delay(header, minimum):
+    try:
+        seconds = int(header)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(header)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            seconds = date.timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError, OSError):
+            seconds = minimum
+    return max(minimum, seconds)
+
+
+def request(url, *, stage, token=None, payload=None, form=None, missing_ok=False,
+            timeout=30, retry_token_exchange=False, idempotency_key=None):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = str(idempotency_key)
     data = None
     if form is not None:
         data = urlencode(form).encode()
@@ -37,19 +59,30 @@ def request(url, *, token=None, payload=None, form=None, missing_ok=False, timeo
     elif payload is not None:
         data = json.dumps(payload, separators=(",", ":")).encode()
         headers["Content-Type"] = "application/json"
-    try:
-        with build_opener(NoRedirect()).open(Request(url, headers=headers, data=data), timeout=timeout) as response:
-            if response.headers.get("X-Function-Error", "").lower() == "true":
-                raise DeploymentError("Проверочный вызов функции завершился ошибкой")
-            result = json.loads(response.read(2**20))
-    except HTTPError as error:
-        if missing_ok and error.code == 404:
-            return None
-        raise DeploymentError(f"API отклонил запрос (HTTP {error.code})") from None
-    except (URLError, OSError, ValueError):
-        raise DeploymentError("Не удалось получить корректный ответ API") from None
+    opener = build_opener(NoRedirect())
+    delays = THROTTLE_DELAYS if data is None or retry_token_exchange else ()
+    for minimum in (*delays, None):
+        try:
+            with opener.open(Request(url, headers=headers, data=data), timeout=timeout) as response:
+                if response.headers.get("X-Function-Error", "").lower() == "true":
+                    raise DeploymentError(f"{stage}: проверочный вызов функции завершился ошибкой")
+                result = json.loads(response.read(2**20))
+            break
+        except HTTPError as error:
+            error.close()
+            if missing_ok and error.code == 404:
+                return None
+            if error.code == 429 and minimum is not None:
+                delay = throttle_delay((error.headers or {}).get("Retry-After", ""), minimum)
+                if delay <= MAX_THROTTLE_DELAY:
+                    print(f"{stage}: HTTP 429, повтор через {delay:.1f} с", file=sys.stderr, flush=True)
+                    time.sleep(delay)
+                    continue
+            raise DeploymentError(f"{stage}: API отклонил запрос (HTTP {error.code})") from None
+        except (URLError, OSError, ValueError):
+            raise DeploymentError(f"{stage}: не удалось получить корректный ответ API") from None
     if not isinstance(result, dict):
-        raise DeploymentError("Некорректный формат ответа API")
+        raise DeploymentError(f"{stage}: некорректный формат ответа API")
     return result
 
 
@@ -57,9 +90,10 @@ def exchange(service_account):
     url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
     delimiter = "&" if "?" in url else "?"
     audience = "https://github.com/" + os.environ["GITHUB_REPOSITORY_OWNER"]
-    jwt = request(url + delimiter + urlencode({"audience": audience}),
+    jwt = request(url + delimiter + urlencode({"audience": audience}), stage="Получение GitHub OIDC",
                   token=os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])["value"]
-    return request("https://auth.yandex.cloud/oauth/token", form={
+    return request("https://auth.yandex.cloud/oauth/token", stage="Обмен OIDC на Yandex IAM",
+                   retry_token_exchange=True, form={
         "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
         "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
         "audience": service_account,
@@ -68,22 +102,22 @@ def exchange(service_account):
     })["access_token"]
 
 
-def operation_result(operation, token):
+def operation_result(operation, token, stage):
     for _ in range(90):
         if operation.get("done") is True:
             if "error" in operation or not isinstance(operation.get("response"), dict):
-                raise DeploymentError("Операция Cloud Functions завершилась ошибкой")
+                raise DeploymentError(f"{stage}: операция Cloud Functions завершилась ошибкой")
             return operation["response"]
         time.sleep(5)
-        operation = request(f"{OPERATIONS}/{operation['id']}", token=token)
-    raise DeploymentError("Операция Cloud Functions ещё не завершена")
+        operation = request(f"{OPERATIONS}/{operation['id']}", token=token, stage=f"{stage}, ожидание операции")
+    raise DeploymentError(f"{stage}: операция Cloud Functions ещё не завершена")
 
 
 def verify_private(function_id, token):
     page = {"pageSize": "100"}
     while True:
         result = request(f"{FUNCTIONS}/functions/{function_id}:listAccessBindings?" + urlencode(page),
-                         token=token)
+                         token=token, stage="Чтение прав функции")
         for binding in result.get("accessBindings", []):
             if binding["subject"]["id"].removeprefix("system:") in ("allUsers", "allAuthenticatedUsers"):
                 raise DeploymentError("У функции обнаружен публичный доступ")
@@ -96,7 +130,7 @@ def release_functions(folder, name, token):
     pattern = re.compile(re.escape(name) + r"(?:-([1-9][0-9]{0,19}))?")
     page = {"folderId": folder, "pageSize": "100"}
     while True:
-        result = request(f"{FUNCTIONS}/functions?" + urlencode(page), token=token)
+        result = request(f"{FUNCTIONS}/functions?" + urlencode(page), token=token, stage="Чтение списка функций")
         for function in result.get("functions", []):
             match = pattern.fullmatch(function["name"])
             if match:
@@ -109,11 +143,17 @@ def release_functions(folder, name, token):
 def list_versions(function_id, token):
     page = {"functionId": function_id, "pageSize": "100"}
     while True:
-        result = request(f"{FUNCTIONS}/versions?" + urlencode(page), token=token)
+        result = request(f"{FUNCTIONS}/versions?" + urlencode(page), token=token, stage="Чтение списка версий")
         yield from result.get("versions", [])
         if not result.get("nextPageToken"):
             return
         page["pageToken"] = result["nextPageToken"]
+
+
+def version_by_tag(function_id, tag, token):
+    query = urlencode({"functionId": function_id, "tag": tag})
+    return request(f"{FUNCTIONS}/versions:byTag?{query}", token=token, missing_ok=True,
+                   stage="Чтение версии по тегу")
 
 
 def select_candidate(folder, name, description, environment, token, *, expected_reference=None):
@@ -136,8 +176,7 @@ def select_candidate(folder, name, description, environment, token, *, expected_
             continue
         function_id = function["id"]
         verify_private(function_id, token)
-        query = urlencode({"functionId": function_id, "tag": f"release-{reference}"})
-        version = request(f"{FUNCTIONS}/versions:byTag?{query}", token=token, missing_ok=True)
+        version = version_by_tag(function_id, f"release-{reference}", token)
         if version is None:
             versions = list(list_versions(function_id, token))
             if not versions and incomplete is None:
@@ -161,6 +200,8 @@ def select_candidate(folder, name, description, environment, token, *, expected_
 def publish(sha, package, token, *, initialize, issuance_mode="paused", version_proof=""):
     if issuance_mode not in ISSUANCE_MODES or (initialize and issuance_mode != "paused"):
         raise DeploymentError("Инициализация доступна только при паузе выдачи")
+    if initialize and version_proof:
+        raise DeploymentError("Проверка по version-proof требует выключенной инициализации")
     if version_proof and not re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", version_proof):
         raise DeploymentError("Укажите полный version-proof из согласованного запуска")
     folder = os.environ["YC_FOLDER_ID"].strip()
@@ -199,19 +240,28 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
     tag = f"release-{reference}"
     environment["ZVENFIT_RELEASE_REF"] = reference
     if function_id is None:
-        function = operation_result(request(f"{FUNCTIONS}/functions", token=token, payload={
+        stage = "Создание функции"
+        function = operation_result(request(f"{FUNCTIONS}/functions", token=token, stage=stage, payload={
             "folderId": folder, "name": name, "description": description,
             "labels": {"release-ref": reference},
-        }), token)
+        }), token, stage)
         function_id = function["id"]
         verify_private(function_id, token)
     if existing is None:
         if next(list_versions(function_id, token), None) is not None:
             raise DeploymentError("У функции уже есть версия с другим тегом")
-        existing = operation_result(request(f"{FUNCTIONS}/versions", token=token, payload={
+        # A retry of an interrupted run must resolve the same version creation, even before it appears in lists.
+        stage = "Создание версии"
+        version_key = uuid5(NAMESPACE_URL, f"{FUNCTIONS}/functions/{function_id}/versions/{tag}")
+        created = operation_result(request(f"{FUNCTIONS}/versions", token=token, stage=stage,
+                                           idempotency_key=version_key, payload={
             **version, "tag": [tag], "environment": environment, "functionId": function_id, "description": description,
             "content": b64encode(package).decode("ascii"),
-        }), token)
+        }), token, stage)
+        existing = version_by_tag(function_id, tag, token)
+        if (existing is None or existing.get("id") != created.get("id") or existing.get("status") != "ACTIVE"
+                or existing.get("environment") != environment):
+            raise DeploymentError("Созданная версия ещё не подтверждена по тегу с ожидаемыми настройками")
     version_id = existing.get("id")
     if (not isinstance(version_id, str) or not version_id
             or existing.get("description") != description or existing.get("functionId") != function_id):
@@ -224,6 +274,7 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
     print(f"Кандидат выбран. SHA {sha}, режим {issuance_mode}, version-proof {selected_proof}", flush=True)
     operation = "initialize" if initialize else "health"
     probe = request(f"https://functions.yandexcloud.net/{function_id}?tag={tag}&integration=raw", token=token,
+                    stage="Инициализация YDB" if initialize else "Проверка health",
                     payload={"operation": operation, "expected_version": version_id}, timeout=65)
     if (probe.get("ok") is not True or probe.get("release") != sha or probe.get("operation") != operation
             or probe.get("function_version") != version_id
@@ -248,6 +299,8 @@ def main():
         parser.error("Нужен явный запуск с точным SHA ветки main и аккаунтом выкладки")
     if args.initialize and args.issuance_mode != "paused":
         parser.error("Инициализация доступна только при паузе выдачи")
+    if args.initialize and args.version_proof:
+        parser.error("Проверка по version-proof требует выключенной инициализации")
     try:
         publish(sha, args.package.read_bytes(), exchange(account), initialize=args.initialize,
                 issuance_mode=args.issuance_mode, version_proof=args.version_proof)
