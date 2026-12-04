@@ -1,15 +1,17 @@
 """Cloud invocation, durability boundaries and release packaging with synthetic data."""
 from base64 import b64encode
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from email.utils import formatdate
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
@@ -19,7 +21,8 @@ from cloud_state import StateUnavailable, restore_pair, snapshot_pair
 from database import connection
 from ops import backup
 from scripts.cloud_package import MODULES, package, prepare_import, verify_version
-from scripts.deploy_cloud import DeploymentError, FUNCTIONS, publish, select_candidate
+from scripts.deploy_cloud import (CREATE_VERSION_METADATA, DeploymentError, FUNCTIONS, exchange, publish, request,
+                                  select_candidate, version_creation_key)
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
 
 
@@ -389,6 +392,184 @@ class CloudTest(unittest.TestCase):
                 self.assertEqual(set(archive.namelist()), {"requirements.txt", *(m + ".py" for m in MODULES)})
                 self.assertIn(b"ydb", archive.read("requirements.txt"))
 
+    def test_oidc_rate_limits_use_retry_after_without_logging_tokens(self):
+        env = {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/fixture-auth",
+               "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-request-token", "GITHUB_REPOSITORY_OWNER": "fixture"}
+        jwt = BytesIO(b'{"value":"fixture-jwt"}')
+        iam = BytesIO(b'{"access_token":"fixture-iam-token"}')
+        jwt.headers = iam.headers = {}
+        clock = 1700000000
+        errors = [HTTPError("https://example.invalid", 429, "fixture-error", headers, BytesIO())
+                  for headers in ({"Retry-After": "7"}, {"Retry-After": formatdate(clock + 11, usegmt=True)})]
+        with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.build_opener") as build, \
+                patch("scripts.deploy_cloud.time.sleep") as sleep, patch("scripts.deploy_cloud.time.time", return_value=clock), \
+                redirect_stderr(StringIO()) as output:
+            opener = build.return_value
+            opener.open.side_effect = [errors[0], jwt, errors[1], iam]
+            self.assertEqual(exchange("fixture-deploy-account"), "fixture-iam-token")
+        self.assertEqual(sleep.call_args_list, [call(7), call(11)])
+        self.assertEqual([args[0].get_method() for args, _ in opener.open.call_args_list], ["GET", "GET", "POST", "POST"])
+        self.assertIn("Получение GitHub OIDC: HTTP 429", output.getvalue())
+        self.assertIn("Обмен OIDC на Yandex IAM: HTTP 429", output.getvalue())
+        for secret in (env["ACTIONS_ID_TOKEN_REQUEST_URL"], env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+                       "fixture-jwt", "fixture-iam-token", "fixture-deploy-account", "fixture-error"):
+            self.assertNotIn(secret, output.getvalue())
+
+    def test_rate_limit_retries_are_bounded_and_stop_for_long_server_wait(self):
+        for retry_after, attempts, delays in (("", 3, [call(2), call(5)]), ("120", 1, [])):
+            with self.subTest(retry_after=retry_after), patch("scripts.deploy_cloud.build_opener") as build, \
+                    patch("scripts.deploy_cloud.time.sleep") as sleep, redirect_stderr(StringIO()):
+                opener = build.return_value
+                opener.open.side_effect = [HTTPError("https://example.invalid", 429, "fixture-error",
+                                                     {"Retry-After": retry_after}, BytesIO()) for _ in range(attempts)]
+                with self.assertRaisesRegex(DeploymentError, "Чтение списка функций.*HTTP 429"):
+                    request("https://example.invalid", stage="Чтение списка функций")
+                self.assertEqual(opener.open.call_count, attempts)
+                self.assertEqual(sleep.call_args_list, delays)
+
+    def test_rate_limited_writes_and_function_invocations_are_not_replayed(self):
+        for stage in ("Создание функции", "Создание версии", "Инициализация YDB", "Проверка health"):
+            with self.subTest(stage=stage), patch("scripts.deploy_cloud.build_opener") as build, \
+                    patch("scripts.deploy_cloud.time.sleep") as sleep:
+                opener = build.return_value
+                opener.open.side_effect = HTTPError("https://example.invalid", 429, "fixture-error",
+                                                    {"Retry-After": "1"}, BytesIO())
+                with self.assertRaisesRegex(DeploymentError, f"{stage}.*HTTP 429"):
+                    request("https://example.invalid", stage=stage, payload={"fixture": "data"})
+                self.assertEqual(opener.open.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_recovery_of_version_creation_uses_same_key_and_checks_actual_settings(self):
+        sha, reference = "a" * 40, "b" * 32
+        env = {"ZVENFIT_CLOUD_CONFIG": "fixture-config", "ZVENFIT_TELEGRAM_BOT_TOKEN": "fixture-bot",
+               "ZVENFIT_LIFEPAY_LOGIN": "fixture-login", "ZVENFIT_LIFEPAY_API_KEY": "fixture-api-key",
+               "YC_FOLDER_ID": "fixture-folder", "YC_DEPLOY_SA_ID": "fixture-deploy", "YC_RUNTIME_SA_ID": "fixture-sa",
+               "YC_YDB_ENDPOINT": "grpcs://example.invalid:2135", "YC_YDB_DATABASE": "/fixture"}
+        operations, probes, attempted_keys = {}, [], []
+
+        def api(url, *, payload=None, idempotency_key=None, **options):
+            if "/operations?" in url:
+                return {"operations": []}
+            if url == f"{FUNCTIONS}/versions":
+                attempted_keys.append(idempotency_key)
+                if idempotency_key not in operations:
+                    version = {key: payload[key] for key in ("description", "environment", "functionId")}
+                    version.update(id="fixture-version", status="ACTIVE")
+                    operations[idempotency_key] = {"done": True, "response": version}
+                    raise DeploymentError("Создание версии: API отклонил запрос (HTTP 429)")
+                return operations[idempotency_key]
+            if url.startswith(f"{FUNCTIONS}/versions:byTag?"):
+                return next(iter(operations.values()))["response"]
+            self.assertTrue(url.startswith("https://functions.yandexcloud.net/fixture-function?"))
+            probes.append(payload)
+            return {"ok": True, "release": sha, "operation": "initialize", "function_version": "fixture-version",
+                    "release_ref": reference, "issuance_mode": "paused"}
+
+        # A recently accepted version is temporarily missing from the list on the next run.
+        with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.request", side_effect=api), \
+                patch("scripts.deploy_cloud.select_candidate", return_value=("fixture", "fixture-function", None, reference)), \
+                patch("scripts.deploy_cloud.list_versions", return_value=iter(())), redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(DeploymentError, "Создание версии.*HTTP 429"):
+                publish(sha, b"synthetic package", "fixture", initialize=True)
+            self.assertEqual(probes, [])
+            publish(sha, b"synthetic package", "fixture", initialize=True)
+            with patch.dict("os.environ", {"ZVENFIT_LIFEPAY_API_KEY": "different-fixture-key"}):
+                with self.assertRaisesRegex(DeploymentError, "по тегу с ожидаемыми настройками"):
+                    publish(sha, b"synthetic package", "fixture", initialize=True)
+        self.assertEqual(len(operations), 1)
+        self.assertEqual(len(attempted_keys), 3)
+        self.assertEqual(attempted_keys[0].version, 5)
+        self.assertEqual(probes, [{"operation": "initialize", "expected_version": "fixture-version"}])
+
+    def test_confirmed_version_failure_changes_key_on_next_run_and_unknown_result_keeps_it(self):
+        sha = "a" * 40
+        env = {"ZVENFIT_CLOUD_CONFIG": "fixture-config", "ZVENFIT_TELEGRAM_BOT_TOKEN": "fixture-bot",
+               "ZVENFIT_LIFEPAY_LOGIN": "fixture-login", "ZVENFIT_LIFEPAY_API_KEY": "fixture-api-key",
+               "YC_FOLDER_ID": "fixture-folder", "YC_DEPLOY_SA_ID": "fixture-deploy", "YC_RUNTIME_SA_ID": "fixture-sa",
+               "YC_YDB_ENDPOINT": "grpcs://example.invalid:2135", "YC_YDB_DATABASE": "/fixture"}
+        functions, versions, operations = [], [], {}
+        attempts, probes = [], []
+        failed = {"id": "fixture-failed-operation", "done": True, "error": {"code": 14}, "createdBy": "fixture-deploy",
+                  "createdAt": "2026-12-04T00:00:00Z", "metadata": {"@type": CREATE_VERSION_METADATA}}
+
+        def api(url, *, payload=None, idempotency_key=None, **options):
+            if url.startswith(f"{FUNCTIONS}/functions?"):
+                return {"functions": functions}
+            if url == f"{FUNCTIONS}/functions":
+                functions.append({**payload, "id": "fixture-function", "status": "ACTIVE"})
+                return {"done": True, "response": functions[-1]}
+            if ":listAccessBindings?" in url:
+                return {}
+            if url.startswith(f"{FUNCTIONS}/versions?"):
+                return {"versions": versions}
+            if url.startswith(f"{FUNCTIONS}/versions:byTag?"):
+                return versions[0] if versions else None
+            if "/operations?" in url:
+                # The second operation is accepted but not yet visible in the list on the third run.
+                return {"operations": [failed] if operations else []}
+            if url == f"{FUNCTIONS}/versions":
+                attempts.append(idempotency_key)
+                if idempotency_key in operations:
+                    result = operations[idempotency_key]
+                    if "response" in result:
+                        versions.append(result["response"])
+                    return result
+                if not operations:
+                    operations[idempotency_key] = failed
+                    return failed
+                version = {key: payload[key] for key in ("description", "environment", "functionId")}
+                version.update(id="fixture-version", status="ACTIVE", tags=payload["tag"])
+                operations[idempotency_key] = {"done": True, "response": version}
+                raise DeploymentError("Создание версии: API отклонил запрос (HTTP 429)")
+            self.assertTrue(url.startswith("https://functions.yandexcloud.net/fixture-function?"))
+            probes.append(payload)
+            return {"ok": True, "release": sha, "operation": "initialize", "function_version": "fixture-version",
+                    "release_ref": functions[0]["labels"]["release-ref"], "issuance_mode": "paused"}
+
+        with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.request", side_effect=api), \
+                redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(DeploymentError, "Создание версии.*завершилась ошибкой"):
+                publish(sha, b"synthetic package", "fixture", initialize=True)
+            with self.assertRaisesRegex(DeploymentError, "Создание версии.*HTTP 429"):
+                publish(sha, b"synthetic package", "fixture", initialize=True)
+            self.assertEqual(probes, [])
+            publish(sha, b"synthetic package", "fixture", initialize=True)
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(len(operations), 2)
+        self.assertNotEqual(attempts[0], attempts[1])
+        self.assertEqual(attempts[1], attempts[2])
+        self.assertEqual(probes, [{"operation": "initialize", "expected_version": "fixture-version"}])
+
+    def test_latest_version_operation_across_pages_controls_further_writes(self):
+        older = {"id": "fixture-old", "done": True, "error": {"code": 14}, "createdAt": "2026-12-04T00:00:00Z",
+                 "createdBy": "fixture-deploy", "metadata": {"@type": CREATE_VERSION_METADATA}}
+        latest = {**older, "id": "fixture-new", "createdAt": "2026-12-04T00:00:00.000000001Z"}
+
+        def api(url, **options):
+            query = parse_qs(urlsplit(url).query)
+            if query.get("pageToken") == ["next"]:
+                return {"operations": [older]}
+            return {"operations": [latest], "nextPageToken": "next"}
+
+        with patch("scripts.deploy_cloud.request", side_effect=api) as reads:
+            key_args = ("fixture-function", "fixture-tag", "fixture-token", "fixture-deploy")
+            key = version_creation_key(*key_args)
+            self.assertEqual(reads.call_count, 2)
+            for operation in (older, latest):
+                for fields in ({"done": False}, {"response": {"id": "fixture-version"}}, {"error": {"code": 0}}):
+                    with self.subTest(operation=operation["id"], fields=fields), patch.dict(operation, fields):
+                        with self.assertRaisesRegex(DeploymentError, "Операция создания версии требует сверки"):
+                            version_creation_key(*key_args)
+            with patch.dict(latest, {"createdAt": older["createdAt"]}):
+                with self.assertRaisesRegex(DeploymentError, "определить последнюю операцию создания версии"):
+                    version_creation_key(*key_args)
+            with patch.dict(latest, {"createdBy": "another-initiator"}):
+                with self.assertRaisesRegex(DeploymentError, "с другим инициатором"):
+                    version_creation_key(*key_args)
+            with patch.dict(latest, {"id": "another-failed-operation"}):
+                self.assertNotEqual(key, version_creation_key(*key_args))
+
     def test_publishing_creates_a_separate_paused_candidate_and_probes_that_version(self):
         sha = "a" * 40
         secrets = {
@@ -397,7 +578,7 @@ class CloudTest(unittest.TestCase):
         }
         env = {
             **secrets, "GITHUB_RUN_ID": "12345",
-            "YC_FOLDER_ID": "fixture-folder", "YC_RUNTIME_SA_ID": "fixture-sa",
+            "YC_FOLDER_ID": "fixture-folder", "YC_DEPLOY_SA_ID": "fixture-deploy", "YC_RUNTIME_SA_ID": "fixture-sa",
             "YC_YDB_ENDPOINT": "grpcs://example.invalid:2135", "YC_YDB_DATABASE": "/fixture",
         }
         posted = []
@@ -426,6 +607,8 @@ class CloudTest(unittest.TestCase):
                 return {"done": True, "response": function}
             if ":listAccessBindings?" in url or url.startswith(f"{FUNCTIONS}/versions?"):
                 return {}
+            if "/operations?" in url:
+                return {"operations": []}
             if url.startswith(f"{FUNCTIONS}/versions:byTag?"):
                 version = versions.get(query["functionId"][0])
                 return version if version is not None and query["tag"][0] in version["tags"] else None
@@ -500,6 +683,9 @@ class CloudTest(unittest.TestCase):
         with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.request", side_effect=api), \
                 redirect_stdout(StringIO()):
             writes_before_recheck = len(posted)
+            with self.assertRaisesRegex(DeploymentError, "version-proof требует выключенной инициализации"):
+                publish(sha, b"synthetic package", "fixture", initialize=True, version_proof=first_proof)
+            self.assertEqual(len(posted), writes_before_recheck)
             publish(sha, b"synthetic package", "fixture", initialize=False, version_proof=first_proof)
             self.assertEqual(len(posted), writes_before_recheck + 1)
             versions["fixture-function-1"]["id"] = "fixture-moved-tag"
@@ -515,6 +701,42 @@ class CloudTest(unittest.TestCase):
             publish(sha, b"synthetic package", "fixture", initialize=False)
         self.assertEqual(functions[base_name]["id"], "fixture-function-4")
         self.assertNotEqual(functions[base_name]["labels"]["release-ref"], first_ref)
+
+    def test_version_that_appears_between_tag_and_list_reads_prevents_new_function(self):
+        name, reference = "fixture-release", "b" * 32
+        function = {"id": "fixture-function", "name": name, "status": "ACTIVE", "description": "fixture",
+                    "labels": {"release-ref": reference}}
+        version = {"id": "fixture-version", "functionId": function["id"], "description": "fixture", "status": "ACTIVE",
+                   "tags": [f"release-{reference}"], "environment": {"ZVENFIT_RELEASE_REF": reference}}
+
+        version_without_tag = {**version, "tags": ["$latest"]}
+        for listed_version, later_version in (
+            (version, version),
+            (version, None),
+            (version, {**version, "id": "different-version"}),
+            (version_without_tag, version),
+            (version_without_tag, None),
+        ):
+            tagged_answers = iter((None, later_version))
+
+            def api(url, **options):
+                if url.startswith(f"{FUNCTIONS}/functions?"):
+                    return {"functions": [function]}
+                if ":listAccessBindings?" in url:
+                    return {}
+                if "/versions:byTag?" in url:
+                    return next(tagged_answers)
+                self.assertIn("/versions?", url)
+                return {"versions": [listed_version]}
+
+            with self.subTest(tags=listed_version["tags"], found=later_version is not None), \
+                    patch("scripts.deploy_cloud.request", side_effect=api):
+                if later_version is version:
+                    self.assertEqual(select_candidate("fixture-folder", name, "fixture", {}, "token"),
+                                     (name, function["id"], version, reference))
+                else:
+                    with self.assertRaisesRegex(DeploymentError, "Список версий и поиск по тегу расходятся"):
+                        select_candidate("fixture-folder", name, "fixture", {}, "token")
 
     def test_recovery_skips_failed_function_and_function_with_version_under_another_tag(self):
         name = "fixture-release"
