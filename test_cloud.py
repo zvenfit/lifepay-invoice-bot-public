@@ -709,7 +709,14 @@ class CloudTest(unittest.TestCase):
         version = {"id": "fixture-version", "functionId": function["id"], "description": "fixture", "status": "ACTIVE",
                    "tags": [f"release-{reference}"], "environment": {"ZVENFIT_RELEASE_REF": reference}}
 
-        for later_version in (version, None, {**version, "id": "different-version"}):
+        version_without_tag = {**version, "tags": ["$latest"]}
+        for listed_version, later_version in (
+            (version, version),
+            (version, None),
+            (version, {**version, "id": "different-version"}),
+            (version_without_tag, version),
+            (version_without_tag, None),
+        ):
             tagged_answers = iter((None, later_version))
 
             def api(url, **options):
@@ -720,9 +727,10 @@ class CloudTest(unittest.TestCase):
                 if "/versions:byTag?" in url:
                     return next(tagged_answers)
                 self.assertIn("/versions?", url)
-                return {"versions": [version]}
+                return {"versions": [listed_version]}
 
-            with self.subTest(later_version=later_version), patch("scripts.deploy_cloud.request", side_effect=api):
+            with self.subTest(tags=listed_version["tags"], found=later_version is not None), \
+                    patch("scripts.deploy_cloud.request", side_effect=api):
                 if later_version is version:
                     self.assertEqual(select_candidate("fixture-folder", name, "fixture", {}, "token"),
                                      (name, function["id"], version, reference))

@@ -221,21 +221,27 @@ def select_candidate(folder, name, description, environment, token, *, expected_
         function_id = function["id"]
         verify_private(function_id, token)
         tag = f"release-{reference}"
+        expected_environment = {**environment, "ZVENFIT_RELEASE_REF": reference}
         version = version_by_tag(function_id, tag, token)
         if version is None:
             versions = list(list_versions(function_id, token))
-            tagged_ids = [item.get("id") for item in versions if tag in (item.get("tags") or ())]
-            if not tagged_ids:
+            # The version can appear in the list before its release tag is visible.
+            candidate_ids = [
+                item.get("id") for item in versions
+                if tag in (item.get("tags") or ()) or
+                (item.get("description") == description and item.get("environment") == expected_environment)
+            ]
+            if not candidate_ids:
                 if not versions and incomplete is None:
                     incomplete = (function["name"], function_id, None, reference)
                 pending = pending or any(item.get("status") == "CREATING" for item in versions)
                 continue
             version = version_by_tag(function_id, tag, token)
-            if version is None or not version.get("id") or tagged_ids != [version["id"]]:
+            if version is None or not version.get("id") or candidate_ids != [version["id"]]:
                 raise DeploymentError("Список версий и поиск по тегу расходятся. Повторите проверку позже")
         if version.get("description") != description or version.get("functionId") != function_id:
             raise DeploymentError("Параметры опубликованной версии не совпали")
-        if version.get("environment") != {**environment, "ZVENFIT_RELEASE_REF": reference}:
+        if version.get("environment") != expected_environment:
             continue
         if version.get("status") == "ACTIVE":
             return function["name"], function_id, version, reference
