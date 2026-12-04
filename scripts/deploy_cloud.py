@@ -17,6 +17,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 FUNCTIONS = "https://serverless-functions.api.cloud.yandex.net/functions/v1"
 OPERATIONS = "https://operation.api.cloud.yandex.net/operations"
+CREATE_VERSION_METADATA = "type.googleapis.com/yandex.cloud.serverless.functions.v1.CreateFunctionVersionMetadata"
 RUNTIME_SECRET_KEYS = ("ZVENFIT_CLOUD_CONFIG", "ZVENFIT_TELEGRAM_BOT_TOKEN",
                        "ZVENFIT_LIFEPAY_LOGIN", "ZVENFIT_LIFEPAY_API_KEY")
 ISSUANCE_MODES = ("paused", "one-time", "open")
@@ -156,6 +157,49 @@ def version_by_tag(function_id, tag, token):
                    stage="Чтение версии по тегу")
 
 
+def version_creation_key(function_id, tag, token, deploy_account):
+    resource = f"{FUNCTIONS}/functions/{function_id}"
+    page = {"pageSize": "100"}
+    latest = None
+    latest_time = ""
+    ambiguous = False
+    while True:
+        result = request(f"{resource}/operations?" + urlencode(page), token=token,
+                         stage="Чтение операций создания версии")
+        for operation in result.get("operations", []):
+            if (operation.get("metadata") or {}).get("@type") != CREATE_VERSION_METADATA:
+                continue
+            if operation.get("createdBy") != deploy_account:
+                raise DeploymentError("В истории функции обнаружена операция создания версии с другим инициатором")
+            error = operation.get("error")
+            if (operation.get("done") is not True or "response" in operation or not isinstance(error, dict)
+                    or type(error.get("code")) is not int or error["code"] <= 0):
+                raise DeploymentError("Операция создания версии требует сверки. Повторите проверку позже")
+            created_at = operation.get("createdAt")
+            if not isinstance(created_at, str) or not isinstance(operation.get("id"), str) or not operation["id"]:
+                raise DeploymentError("Не удалось определить последнюю операцию создания версии")
+            created = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z",
+                                   created_at)
+            if not created:
+                raise DeploymentError("Не удалось определить последнюю операцию создания версии")
+            order = created[1] + (created[2] or "").ljust(9, "0")
+            if order > latest_time:
+                latest, latest_time, ambiguous = operation, order, False
+            elif order == latest_time and operation["id"] != latest["id"]:
+                ambiguous = True
+        if not result.get("nextPageToken"):
+            break
+        page["pageToken"] = result["nextPageToken"]
+
+    identity = f"{resource}/versions/{tag}"
+    if ambiguous:
+        raise DeploymentError("Не удалось определить последнюю операцию создания версии")
+    if latest is not None:
+        # A stale view reuses the key of the next operation after the last visible, confirmed failure.
+        identity += f"/after/{latest['id']}"
+    return uuid5(NAMESPACE_URL, identity)
+
+
 def select_candidate(folder, name, description, environment, token, *, expected_reference=None):
     unused_suffix = 0
     incomplete = None
@@ -176,13 +220,19 @@ def select_candidate(folder, name, description, environment, token, *, expected_
             continue
         function_id = function["id"]
         verify_private(function_id, token)
-        version = version_by_tag(function_id, f"release-{reference}", token)
+        tag = f"release-{reference}"
+        version = version_by_tag(function_id, tag, token)
         if version is None:
             versions = list(list_versions(function_id, token))
-            if not versions and incomplete is None:
-                incomplete = (function["name"], function_id, None, reference)
-            pending = pending or any(item.get("status") == "CREATING" for item in versions)
-            continue
+            tagged_ids = [item.get("id") for item in versions if tag in (item.get("tags") or ())]
+            if not tagged_ids:
+                if not versions and incomplete is None:
+                    incomplete = (function["name"], function_id, None, reference)
+                pending = pending or any(item.get("status") == "CREATING" for item in versions)
+                continue
+            version = version_by_tag(function_id, tag, token)
+            if version is None or not version.get("id") or tagged_ids != [version["id"]]:
+                raise DeploymentError("Список версий и поиск по тегу расходятся. Повторите проверку позже")
         if version.get("description") != description or version.get("functionId") != function_id:
             raise DeploymentError("Параметры опубликованной версии не совпали")
         if version.get("environment") != {**environment, "ZVENFIT_RELEASE_REF": reference}:
@@ -205,10 +255,11 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
     if version_proof and not re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", version_proof):
         raise DeploymentError("Укажите полный version-proof из согласованного запуска")
     folder = os.environ["YC_FOLDER_ID"].strip()
+    deploy_account = os.environ["YC_DEPLOY_SA_ID"].strip()
     runtime_account = os.environ["YC_RUNTIME_SA_ID"].strip()
     endpoint = os.environ["YC_YDB_ENDPOINT"].strip()
     database = os.environ["YC_YDB_DATABASE"].strip()
-    if (not all((folder, runtime_account))
+    if (not all((folder, deploy_account, runtime_account))
             or not endpoint.startswith("grpcs://") or not database.startswith("/")):
         raise DeploymentError("Заполните параметры Cloud Functions и YDB")
     secrets = {key: os.environ.get(key, "") for key in RUNTIME_SECRET_KEYS}
@@ -249,10 +300,10 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
         verify_private(function_id, token)
     if existing is None:
         if next(list_versions(function_id, token), None) is not None:
-            raise DeploymentError("У функции уже есть версия с другим тегом")
+            raise DeploymentError("После сверки обнаружилась версия функции. Повторите проверку позже")
         # A retry of an interrupted run must resolve the same version creation, even before it appears in lists.
         stage = "Создание версии"
-        version_key = uuid5(NAMESPACE_URL, f"{FUNCTIONS}/functions/{function_id}/versions/{tag}")
+        version_key = version_creation_key(function_id, tag, token, deploy_account)
         created = operation_result(request(f"{FUNCTIONS}/versions", token=token, stage=stage,
                                            idempotency_key=version_key, payload={
             **version, "tag": [tag], "environment": environment, "functionId": function_id, "description": description,
