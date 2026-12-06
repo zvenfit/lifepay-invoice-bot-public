@@ -7,11 +7,12 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+from socket import timeout as SocketTimeout
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import call, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
@@ -414,6 +415,49 @@ class CloudTest(unittest.TestCase):
         for secret in (env["ACTIONS_ID_TOKEN_REQUEST_URL"], env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
                        "fixture-jwt", "fixture-iam-token", "fixture-deploy-account", "fixture-error"):
             self.assertNotIn(secret, output.getvalue())
+
+    def test_oidc_exchange_retries_timeouts_with_the_same_token(self):
+        env = {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/fixture-auth",
+               "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-request-token", "GITHUB_REPOSITORY_OWNER": "fixture"}
+        jwt = BytesIO(b'{"value":"fixture-jwt"}')
+        iam = BytesIO(b'{"access_token":"fixture-iam-token"}')
+        jwt.headers = iam.headers = {}
+        with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.build_opener") as build, \
+                patch("scripts.deploy_cloud.time.sleep") as sleep, redirect_stderr(StringIO()) as output:
+            opener = build.return_value
+            opener.open.side_effect = [jwt, URLError(SocketTimeout("fixture-connect-error")),
+                                       TimeoutError("fixture-read-error"), iam]
+            self.assertEqual(exchange("fixture-deploy-account"), "fixture-iam-token")
+        self.assertEqual(sleep.call_args_list, [call(2), call(5)])
+        requests = [args[0] for args, _ in opener.open.call_args_list]
+        self.assertEqual([item.get_method() for item in requests], ["GET", "POST", "POST", "POST"])
+        self.assertEqual([item.data for item in requests[2:]], [requests[1].data] * 2)
+        self.assertEqual(output.getvalue().count("Обмен OIDC на Yandex IAM: тайм-аут"), 2)
+        for secret in ("fixture-jwt", "fixture-iam-token", "fixture-connect-error", "fixture-read-error"):
+            self.assertNotIn(secret, output.getvalue())
+
+    def test_token_exchange_retry_limits_and_error_details(self):
+        token_exchange = {"form": {"fixture": "data"}, "retry_token_exchange": True}
+        timeout = TimeoutError("fixture-read-error")
+        for error, options, expected, delays in (
+            (timeout, token_exchange, "тайм-аут ожидания ответа API", [call(2), call(5)]),
+            (timeout, {"payload": {"fixture": "data"}}, "не удалось получить корректный ответ API", []),
+            (URLError("fixture-network-error"), token_exchange,
+             "не удалось получить корректный ответ API (URLError)", []),
+            (URLError(ConnectionResetError("fixture-reset")), token_exchange,
+             "не удалось получить корректный ответ API (ConnectionResetError)", []),
+            (json.JSONDecodeError("fixture-decode-error", "fixture-response-body", 0), token_exchange,
+             "не удалось получить корректный ответ API (JSONDecodeError)", []),
+        ):
+            with self.subTest(error=error, options=options), patch("scripts.deploy_cloud.build_opener") as build, \
+                    patch("scripts.deploy_cloud.time.sleep") as sleep, redirect_stderr(StringIO()):
+                opener = build.return_value
+                opener.open.side_effect = error
+                with self.assertRaises(DeploymentError) as failure:
+                    request("https://example.invalid", stage="fixture-stage", **options)
+                self.assertEqual(str(failure.exception), f"fixture-stage: {expected}")
+                self.assertEqual(opener.open.call_count, 1 + len(delays))
+                self.assertEqual(sleep.call_args_list, delays)
 
     def test_rate_limit_retries_are_bounded_and_stop_for_long_server_wait(self):
         for retry_after, attempts, delays in (("", 3, [call(2), call(5)]), ("120", 1, [])):
