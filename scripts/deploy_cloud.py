@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+from socket import timeout as SocketTimeout
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -21,7 +22,7 @@ CREATE_VERSION_METADATA = "type.googleapis.com/yandex.cloud.serverless.functions
 RUNTIME_SECRET_KEYS = ("ZVENFIT_CLOUD_CONFIG", "ZVENFIT_TELEGRAM_BOT_TOKEN",
                        "ZVENFIT_LIFEPAY_LOGIN", "ZVENFIT_LIFEPAY_API_KEY")
 ISSUANCE_MODES = ("paused", "one-time", "open")
-THROTTLE_DELAYS = (2, 5)
+RETRY_DELAYS = (2, 5)
 MAX_THROTTLE_DELAY = 30
 
 
@@ -61,7 +62,7 @@ def request(url, *, stage, token=None, payload=None, form=None, missing_ok=False
         data = json.dumps(payload, separators=(",", ":")).encode()
         headers["Content-Type"] = "application/json"
     opener = build_opener(NoRedirect())
-    delays = THROTTLE_DELAYS if data is None or retry_token_exchange else ()
+    delays = RETRY_DELAYS if data is None or retry_token_exchange else ()
     for minimum in (*delays, None):
         try:
             with opener.open(Request(url, headers=headers, data=data), timeout=timeout) as response:
@@ -80,8 +81,19 @@ def request(url, *, stage, token=None, payload=None, form=None, missing_ok=False
                     time.sleep(delay)
                     continue
             raise DeploymentError(f"{stage}: API отклонил запрос (HTTP {error.code})") from None
-        except (URLError, OSError, ValueError):
-            raise DeploymentError(f"{stage}: не удалось получить корректный ответ API") from None
+        except (OSError, ValueError) as error:
+            reason = error.reason if isinstance(error, URLError) else error
+            if retry_token_exchange and isinstance(reason, (TimeoutError, SocketTimeout)):
+                if minimum is not None:
+                    print(f"{stage}: тайм-аут, повтор через {minimum} с", file=sys.stderr, flush=True)
+                    time.sleep(minimum)
+                    continue
+                raise DeploymentError(f"{stage}: тайм-аут ожидания ответа API") from None
+            detail = "не удалось получить корректный ответ API"
+            if retry_token_exchange:
+                cause = reason if isinstance(reason, BaseException) else error
+                detail += f" ({type(cause).__name__})"
+            raise DeploymentError(f"{stage}: {detail}") from None
     if not isinstance(result, dict):
         raise DeploymentError(f"{stage}: некорректный формат ответа API")
     return result
