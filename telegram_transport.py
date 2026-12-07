@@ -9,7 +9,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 
 
 API_HOST = "api.telegram.org"
-CONNECT_TIMEOUT = 3
+FALLBACK_CONNECT_TIMEOUT = 3
 
 
 class TelegramAPIError(Exception):
@@ -46,11 +46,11 @@ class TelegramHTTPSHandler(HTTPSHandler):
     def connect_socket(self, address, timeout, source_address):
         # Choose an address at TCP connect time, before TLS or the HTTP request.
         # HTTPSConnection still verifies the certificate for API_HOST.
-        connect_timeout = min(timeout, CONNECT_TIMEOUT)
         try:
-            sock = socket.create_connection(address, connect_timeout, source_address)
+            return socket.create_connection(address, timeout, source_address)
         except OSError:
-            sock = socket.create_connection((self.fallback_ipv4, address[1]), connect_timeout, source_address)
+            fallback_timeout = min(timeout, FALLBACK_CONNECT_TIMEOUT)
+            sock = socket.create_connection((self.fallback_ipv4, address[1]), fallback_timeout, source_address)
         sock.settimeout(timeout)
         return sock
 

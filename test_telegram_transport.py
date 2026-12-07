@@ -27,13 +27,13 @@ class TelegramTransportTests(unittest.TestCase):
 
     def test_dns_route_stays_first(self):
         self.assertTrue(self.api.call("sendMessage", {"chat_id": 10, "text": "fixture"}))
-        self.connect.assert_called_once_with(("api.telegram.org", 443), 3, None)
+        self.connect.assert_called_once_with(("api.telegram.org", 443), 10, None)
 
     def test_connect_timeout_selects_fallback_before_sending(self):
         self.connect.side_effect = [TimeoutError, self.raw_socket]
         self.assertTrue(self.api.call("sendMessage", {"chat_id": 10, "text": "fixture"}))
         self.assertEqual(self.connect.call_args_list, [
-            call(("api.telegram.org", 443), 3, None), call(("192.0.2.1", 443), 3, None),
+            call(("api.telegram.org", 443), 10, None), call(("192.0.2.1", 443), 3, None),
         ])
         self.raw_socket.settimeout.assert_called_once_with(10)
         self.wrap.assert_called_once_with(self.raw_socket, server_hostname="api.telegram.org")
@@ -42,8 +42,13 @@ class TelegramTransportTests(unittest.TestCase):
         self.assertEqual(data.count(b"POST /bot1234:fixture/sendMessage"), 1)
 
     def test_response_timeout_does_not_repeat_the_request_on_fallback(self):
-        self.tls_socket.makefile.side_effect = TimeoutError
+        response = Mock(spec=BytesIO)
+        response.readline.side_effect = TimeoutError
+        self.tls_socket.makefile.return_value = response
         with self.assertRaises(TelegramAPIError) as failed:
             self.api.call("sendMessage", {"chat_id": 10, "text": "fixture"})
         self.assertIsNone(failed.exception.code)
-        self.connect.assert_called_once_with(("api.telegram.org", 443), 3, None)
+        self.connect.assert_called_once_with(("api.telegram.org", 443), 10, None)
+        response.readline.assert_called_once()
+        data = b"".join(args[0] for args, _ in self.tls_socket.sendall.call_args_list)
+        self.assertEqual(data.count(b"POST /bot1234:fixture/sendMessage"), 1)
