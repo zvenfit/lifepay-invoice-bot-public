@@ -1,9 +1,15 @@
 """HTTPS transport for the Telegram Bot API. Constructing a client is offline."""
 import json
 import re
-from http.client import HTTPException
+import socket
+from http.client import HTTPException, HTTPSConnection
+from ipaddress import IPv4Address
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+
+API_HOST = "api.telegram.org"
+FALLBACK_CONNECT_TIMEOUT = 3
 
 
 class TelegramAPIError(Exception):
@@ -23,13 +29,42 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class TelegramHTTPSHandler(HTTPSHandler):
+    def __init__(self, fallback_ipv4):
+        super().__init__()
+        self.fallback_ipv4 = str(IPv4Address(fallback_ipv4))
+
+    def https_open(self, request):
+        return self.do_open(self.connection, request, context=self._context)
+
+    def connection(self, host, **kwargs):
+        connection = HTTPSConnection(host, **kwargs)
+        if connection.host == API_HOST:
+            connection._create_connection = self.connect_socket
+        return connection
+
+    def connect_socket(self, address, timeout, source_address):
+        # Choose an address at TCP connect time, before TLS or the HTTP request.
+        # HTTPSConnection still verifies the certificate for API_HOST.
+        try:
+            return socket.create_connection(address, timeout, source_address)
+        except OSError:
+            fallback_timeout = min(timeout, FALLBACK_CONNECT_TIMEOUT)
+            sock = socket.create_connection((self.fallback_ipv4, address[1]), fallback_timeout, source_address)
+        sock.settimeout(timeout)
+        return sock
+
+
 class TelegramAPI:
-    def __init__(self, token):
+    def __init__(self, token, *, fallback_ipv4=None):
         if not isinstance(token, str) or not re.fullmatch(r"[1-9][0-9]{0,19}:[A-Za-z0-9_-]+", token):
             raise ValueError("Некорректный токен Telegram-бота")
         self.bot_id = token.split(":", 1)[0]
-        self._base = "https://api.telegram.org/bot" + token
-        self._opener = build_opener(NoRedirect())
+        self._base = f"https://{API_HOST}/bot{token}"
+        handlers = [NoRedirect()]
+        if fallback_ipv4:
+            handlers.append(TelegramHTTPSHandler(fallback_ipv4))
+        self._opener = build_opener(*handlers)
 
     def call(self, method, params):
         if method not in ("getUpdates", "sendMessage", "editMessageText", "answerCallbackQuery"):

@@ -154,7 +154,8 @@ def handler(event, context):
         elif (mode != "open" or settings.get("issuance_paused") is not False
               or settings.get("approved_issue") is not None):
             raise ValueError("Рабочей выдаче нужно явное снятие паузы в конфигурации")
-        api = TelegramAPI(os.environ["ZVENFIT_TELEGRAM_BOT_TOKEN"])
+        api = TelegramAPI(os.environ["ZVENFIT_TELEGRAM_BOT_TOKEN"],
+                          fallback_ipv4=os.environ.get("ZVENFIT_TELEGRAM_API_FALLBACK_IPV4"))
         login = os.environ["ZVENFIT_LIFEPAY_LOGIN"].strip()
         provider = LifePay(login, os.environ["ZVENFIT_LIFEPAY_API_KEY"].strip())
         result = run(event, operation, ydb_state(), settings, api, provider, login=login)
