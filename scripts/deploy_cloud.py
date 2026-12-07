@@ -4,6 +4,7 @@ from base64 import b64encode
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -290,6 +291,12 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
         "environment": {"ZVENFIT_RELEASE_SHA": sha, "ZVENFIT_ISSUANCE_MODE": issuance_mode,
                         "ZVENFIT_YDB_ENDPOINT": endpoint, "ZVENFIT_YDB_DATABASE": database},
     }
+    fallback_ipv4 = os.environ.get("ZVENFIT_TELEGRAM_API_FALLBACK_IPV4", "").strip()
+    if fallback_ipv4:
+        try:
+            version["environment"]["ZVENFIT_TELEGRAM_API_FALLBACK_IPV4"] = str(IPv4Address(fallback_ipv4))
+        except ValueError:
+            raise DeploymentError("Укажите один IPv4-адрес в ZVENFIT_TELEGRAM_API_FALLBACK_IPV4") from None
     package_digest = sha256(package).hexdigest()
     # Runtime credentials must not affect resource names or descriptions.
     config_digest = sha256(json.dumps(version, sort_keys=True).encode()).hexdigest()
