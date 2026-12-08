@@ -1,8 +1,9 @@
 """Exercise the Bot API connection fallback without outgoing sockets."""
 from contextlib import ExitStack
-from io import BytesIO
+from io import BytesIO, RawIOBase
 import socket
 import ssl
+from threading import BoundedSemaphore, Event
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -224,6 +225,86 @@ class TelegramTransportTests(unittest.TestCase):
         self.raw_socket.settimeout.assert_called_once_with(3)
         self.raw_socket.connect.assert_called_once_with(primary[4])
         self.wrap.assert_not_called()
+
+    def test_stalled_dns_does_not_delay_the_caller_or_block_a_numeric_route(self):
+        peer = ("192.0.2.1", 443)
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", peer)]
+        started = Event()
+        unblock = Event()
+        finished = Event()
+
+        def resolve(host, port, *, type, flags=0):
+            if flags == socket.AI_NUMERICHOST:
+                self.assertEqual((host, port), peer)
+                return addresses
+            started.set()
+            try:
+                unblock.wait(3)
+                return addresses
+            finally:
+                finished.set()
+
+        with patch("telegram_transport.time.monotonic", return_value=49.9), \
+                patch("telegram_transport.DNS_SLOTS", BoundedSemaphore(1)), \
+                patch("socket.getaddrinfo", side_effect=resolve) as dns, \
+                patch("socket.socket", return_value=self.raw_socket):
+            try:
+                api = TelegramAPI("1234:fixture", deadline=50)
+                with self.assertRaises(TelegramNotSent):
+                    api.call("sendMessage", {"chat_id": 10, "text": "fixture"})
+                self.assertTrue(started.wait(1))
+                self.assertFalse(finished.is_set())
+                self.tls_socket.sendall.assert_not_called()
+                with self.assertRaises(TelegramNotSent):
+                    api.call("sendMessage", {"chat_id": 10, "text": "fixture"})
+                dns.assert_called_once()
+
+                route = telegram_route("192.0.2.1")
+                route.choice = (300, "192.0.2.1")
+                api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+                self.assertTrue(api.call("sendMessage", {"chat_id": 10, "text": "fixture"}))
+                self.assertFalse(finished.is_set())
+                self.assertEqual(dns.call_count, 2)
+            finally:
+                unblock.set()
+                self.assertTrue(finished.wait(1))
+
+    def test_absolute_deadline_applies_to_successive_header_and_body_reads(self):
+        headers, body = self.reply.split(b"\r\n\r\n")
+        status, fields = headers.split(b"\r\n", 1)
+        fragments = {
+            "headers": [status + b"\r\n", fields + b"\r\n", b"\r\n", body],
+            "body": [headers + b"\r\n\r\n", body[:5], body[5:]],
+        }
+        primary = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))
+        for phase, pieces in fragments.items():
+            with self.subTest(phase=phase), patch("telegram_transport.time.monotonic", return_value=41) as clock, \
+                    patch("socket.getaddrinfo", return_value=[primary]), \
+                    patch("socket.socket", return_value=self.raw_socket):
+                chunks = iter(pieces)
+                read_timeouts = []
+                tls_socket = self.tls_socket
+                tls_socket.reset_mock()
+
+                class SlowReply(RawIOBase):
+                    def readable(self):
+                        return True
+
+                    def readinto(self, buffer):
+                        read_timeouts.append(tls_socket.settimeout.call_args.args[0])
+                        chunk = next(chunks, b"")
+                        buffer[:len(chunk)] = chunk
+                        clock.return_value += 4
+                        return len(chunk)
+
+                self.tls_socket.makefile.return_value = SlowReply()
+                api = TelegramAPI("1234:fixture", deadline=50)
+                with self.assertRaises(TelegramAPIError) as failed:
+                    api.call("sendMessage", {"chat_id": 10, "text": "fixture"})
+                self.assertNotIsInstance(failed.exception, TelegramNotSent)
+                self.assertEqual(read_timeouts, [9, 5, 1])
+                writes = b"".join(args[0] for args, _ in tls_socket.sendall.call_args_list)
+                self.assertEqual(writes.count(b"POST "), 1)
 
     def test_deadline_after_the_request_headers_is_ambiguous(self):
         primary = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))

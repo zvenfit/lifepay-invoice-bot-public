@@ -20,10 +20,7 @@ TIMER = "yandex.cloud.events.serverless.triggers.TimerMessage"
 EFFECT_TIMEOUT = 38
 # Leave the final 10 seconds of the 60-second invocation for the checkpoint and lease release.
 TELEGRAM_IO_TIMEOUT = 50
-
-
-class EffectDeadlineExceeded(StateUnavailable):
-    pass
+TELEGRAM_RECOVERY_TIMEOUT = 55
 
 
 def classify(event):
@@ -54,7 +51,7 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
 
     def check_deadline():
         if time.monotonic() >= deadline:
-            raise EffectDeadlineExceeded("Истекло время подготовки внешнего запроса")
+            raise StateUnavailable("Истекло время подготовки внешнего запроса")
 
     if operation == "telegram":
         check_deadline()
@@ -97,6 +94,21 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 checkpoint()
                 check_deadline()
 
+            def before_telegram_effect():
+                check_deadline()
+                state.save(holder, snapshot_pair(directory), deadline=deadline)
+                check_deadline()
+
+            def restore_reply_checkpoint():
+                snapshot = snapshot_pair(directory)
+                end = deadline + TELEGRAM_RECOVERY_TIMEOUT - EFFECT_TIMEOUT
+                first_attempt = (time.monotonic() + end) / 2
+                try:
+                    state.save(holder, snapshot, deadline=first_attempt)
+                except Exception:
+                    # Preserve time for a second save of the same snapshot under the same lease.
+                    state.save(holder, snapshot, deadline=end)
+
             billing = Billing(bills, config.ttl, clock=clock, provider=provider, staff=config.staff,
                               transaction_history=config.transaction_history, issuance_paused=config.issuance_paused,
                               approved_issue=config.approved_issue, before_create=before_effect, invoice=config.invoice)
@@ -110,14 +122,16 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 bind_transport(telegram, instance)
             if importing:
                 invalidate_telegram_actions(telegram)
-            bot = TelegramBot(Chat(billing), CheckpointedTelegram(api, before_effect), telegram, clock=clock)
+            bot = TelegramBot(Chat(billing), CheckpointedTelegram(api, before_telegram_effect), telegram, clock=clock)
             provider_answered = None
             if operation == "telegram":
                 check_deadline()
                 try:
                     bot.process_update(event)
+                except TelegramNotSent:
+                    restore_reply_checkpoint()
+                    raise
                 except TelegramAPIError:
-                    # A reply known not to have been accepted may be back in the queue.
                     checkpoint()
                     raise
             elif operation == "timer":
@@ -140,8 +154,9 @@ class CheckpointedTelegram:
         if method in ("sendMessage", "editMessageText"):
             try:
                 self.before_effect()
-            except EffectDeadlineExceeded:
-                raise TelegramNotSent() from None
+            except Exception as error:
+                # The checkpoint response can be lost after YDB committed the claim.
+                raise TelegramNotSent() from error
         return self.api.call(method, params)
 
 

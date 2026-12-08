@@ -70,20 +70,37 @@ class YdbState:
     def retries(self):
         return self.sdk.RetrySettings(max_retries=2, idempotent=True)
 
-    def change(self, callback, query=READ_LEASE):
+    def request_settings(self, deadline):
+        if deadline is None:
+            return self.settings
+        timeout = min(self.settings.timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise StateUnavailable("Истекло время записи состояния")
+        return (self.sdk.BaseRequestSettings().with_timeout(timeout)
+                .with_operation_timeout(min(self.settings.operation_timeout, timeout)))
+
+    def change(self, callback, query=READ_LEASE, *, deadline=None):
         def operation(session):
             with session.transaction(self.sdk.QuerySerializableReadWrite()) as tx:
-                with tx.execute(query, settings=self.settings) as result:
+                with tx.execute(query, settings=self.request_settings(deadline)) as result:
                     rows = next(iter(result)).rows
                 try:
                     return callback(tx, rows[0] if rows else None)
                 except StateUnavailable:
-                    tx.rollback(settings=self.settings)
+                    settings = self.settings if deadline is None else self.sdk.BaseRequestSettings().with_timeout(0.1)
+                    tx.rollback(settings=settings)
                     raise
-        return self.pool.retry_operation_sync(operation, retry_settings=self.retries())
 
-    def commit(self, tx, query, parameters=None):
-        with tx.execute(query, parameters, commit_tx=True, settings=self.settings) as result:
+        if deadline is None:
+            retries = self.retries()
+        else:
+            # The caller divides the time between attempts. Avoid the SDK's additional backoff.
+            timeout = self.request_settings(deadline).timeout
+            retries = self.sdk.RetrySettings(max_retries=0, max_session_acquire_timeout=timeout)
+        return self.pool.retry_operation_sync(operation, retry_settings=retries)
+
+    def commit(self, tx, query, parameters=None, *, deadline=None):
+        with tx.execute(query, parameters, commit_tx=True, settings=self.request_settings(deadline)) as result:
             list(result)
 
     def acquire(self, holder, *, initialize=False):
@@ -101,12 +118,12 @@ class YdbState:
             return row.snapshot if row is not None else b""
         return self.change(acquire_row, READ)
 
-    def save(self, holder, snapshot):
+    def save(self, holder, snapshot, *, deadline=None):
         def save_row(tx, row):
             if row is None or row.holder != holder or row.leased_until <= self.clock():
                 raise StateUnavailable("Функция больше не владеет состоянием")
-            self.commit(tx, SAVE, {"$snapshot": snapshot})
-        self.change(save_row)
+            self.commit(tx, SAVE, {"$snapshot": snapshot}, deadline=deadline)
+        self.change(save_row, deadline=deadline)
 
     def release(self, holder):
         def release_row(tx, row):

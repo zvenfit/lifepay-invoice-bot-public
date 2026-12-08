@@ -47,7 +47,7 @@ class MemoryState:
         finally:
             self.holder = None
 
-    def save(self, holder, data):
+    def save(self, holder, data, *, deadline=None):
         if self.fail_save or holder is not self.holder:
             raise StateUnavailable("Checkpoint unavailable")
         self.data = data
@@ -169,7 +169,7 @@ class CloudTest(unittest.TestCase):
         elapsed = 36
         save = self.state.save
 
-        def slow_checkpoint(holder, data):
+        def slow_checkpoint(holder, data, *, deadline=None):
             nonlocal elapsed
             save(holder, data)
             elapsed = 39
@@ -179,6 +179,57 @@ class CloudTest(unittest.TestCase):
             run(update, "telegram", self.state, self.settings, self.api, self.provider,
                 login=self.login, clock=lambda: self.now, deadline=38)
 
+        self.assertEqual(self.api.history, [])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+
+    def test_start_keeps_the_reply_when_the_claim_checkpoint_response_is_lost(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        save = self.state.save
+        saved = []
+
+        def lose_first_response(holder, data, *, deadline=None):
+            save(holder, data)
+            saved.append(data)
+            if len(saved) == 1:
+                raise StateUnavailable("Synthetic lost checkpoint response")
+
+        with patch.object(self.state, "save", side_effect=lose_first_response), self.assertRaises(TelegramNotSent):
+            self.invoke(update)
+
+        self.assertEqual(len(saved), 2)
+        self.assertEqual(self.api.history, [])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+
+    def test_start_retries_the_recovery_checkpoint_after_its_first_failure(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        elapsed = 36
+        save = self.state.save
+        attempts = []
+        deadlines = []
+
+        def fail_first_recovery(holder, data, *, deadline=None):
+            nonlocal elapsed
+            attempts.append((holder, data))
+            deadlines.append(deadline)
+            if len(attempts) == 2:
+                raise StateUnavailable("Synthetic failed recovery checkpoint")
+            save(holder, data)
+            elapsed = 39
+
+        with patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
+                patch.object(self.state, "save", side_effect=fail_first_recovery), self.assertRaises(TelegramNotSent):
+            run(update, "telegram", self.state, self.settings, self.api, self.provider,
+                login=self.login, clock=lambda: self.now, deadline=38)
+
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(attempts[1], attempts[2])
+        self.assertEqual(deadlines, [38, 47, 55])
         self.assertEqual(self.api.history, [])
         self.invoke(update)
         self.invoke(update)
@@ -393,18 +444,18 @@ class CloudTest(unittest.TestCase):
 
     def test_one_time_approval_expiring_during_checkpoint_never_reaches_life_pay(self):
         self.invoke({"operation": "initialize"})
-        deadline = self.now + 1
+        expires_at = self.now + 1
         self.settings["approved_issue"] = {
             "reference": "one-approved", "issuer_id": TRAINER, "amount_rubles": 875,
-            "expires_at": datetime.fromtimestamp(deadline, timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
         }
         self.invoke(self.telegram(TRAINER))
         self.invoke(self.telegram(TRAINER, label="Согласованный счёт · 875 ₽"))
         save = self.state.save
 
-        def slow_checkpoint(holder, snapshot):
+        def slow_checkpoint(holder, snapshot, *, deadline=None):
             save(holder, snapshot)
-            self.now = deadline
+            self.now = expires_at
 
         with patch.object(self.state, "save", side_effect=slow_checkpoint):
             self.invoke(self.telegram(TRAINER, label="Получить ссылку"))
