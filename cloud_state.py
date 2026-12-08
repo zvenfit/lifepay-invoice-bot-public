@@ -1,4 +1,5 @@
 """Durable, fenced checkpoints for the two SQLite databases in Cloud Functions."""
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from functools import lru_cache
 from io import BytesIO
@@ -6,6 +7,7 @@ from pathlib import Path
 import os
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Thread
 import time
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -57,6 +59,29 @@ class StateUnavailable(RuntimeError):
 
 class StateBusy(StateUnavailable):
     pass
+
+
+class StateLeaseLost(StateUnavailable):
+    pass
+
+
+def retry_state_change(operation, deadline):
+    delay = 0.25
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            raise StateUnavailable("Истекло время записи состояния")
+        # A slow attempt should leave time for another one when the window allows it.
+        attempt_deadline = min(deadline, now + max(1, (deadline - now) / 2))
+        try:
+            return operation(attempt_deadline)
+        except StateLeaseLost:
+            raise
+        except Exception:
+            if time.monotonic() + delay >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 1)
 
 
 class YdbState:
@@ -121,20 +146,20 @@ class YdbState:
     def save(self, holder, snapshot, *, deadline=None):
         def save_row(tx, row):
             if row is None or row.holder != holder or row.leased_until <= self.clock():
-                raise StateUnavailable("Функция больше не владеет состоянием")
+                raise StateLeaseLost("Функция больше не владеет состоянием")
             self.commit(tx, SAVE, {"$snapshot": snapshot}, deadline=deadline)
         self.change(save_row, deadline=deadline)
 
-    def release(self, holder):
+    def release(self, holder, *, deadline=None):
         def release_row(tx, row):
             if row is not None and row.holder == holder:
-                self.commit(tx, RELEASE, {"$holder": ""})
+                self.commit(tx, RELEASE, {"$holder": ""}, deadline=deadline)
             else:
-                tx.rollback(settings=self.settings)
-        self.change(release_row)
+                tx.rollback(settings=self.request_settings(deadline))
+        self.change(release_row, deadline=deadline)
 
     @contextmanager
-    def lease(self, *, initialize=False, retry_busy=False):
+    def lease(self, *, initialize=False, retry_busy=False, release_deadline=None):
         holder = uuid4().hex
         try:
             snapshot = self.acquire(holder, initialize=initialize)
@@ -147,7 +172,75 @@ class YdbState:
         try:
             yield holder, snapshot
         finally:
-            self.release(holder)
+            if release_deadline is None:
+                self.release(holder)
+            else:
+                retry_state_change(lambda deadline: self.release(holder, deadline=deadline), release_deadline)
+
+
+def query_session_pool(sdk, driver):
+    class DeadlineSession(sdk.QuerySession):
+        def _attach(self):
+            # YDB 3.37.0 applies the pool timeout to CreateSession only.
+            remaining = self.attach_deadline - time.monotonic()
+            if remaining <= 0:
+                self._close_session(invalidate=True)
+                raise sdk.issues.Timeout("Истекло время подключения сессии YDB")
+            try:
+                return super()._attach(first_resp_timeout=remaining)
+            except FutureTimeout as error:
+                raise sdk.issues.Timeout("Истекло время подключения сессии YDB") from error
+
+    class DeadlineSessionPool(sdk.QuerySessionPool):
+        def __init__(self, driver, *, size):
+            super().__init__(driver, size=size)
+            self.opening_slots = BoundedSemaphore(size)
+
+        def _create_new_session(self, timeout):
+            deadline = time.monotonic() + (5 if timeout is None else timeout)
+            if timeout is not None and timeout <= 0:
+                raise sdk.issues.Timeout("Истекло время создания сессии YDB")
+            if not self.opening_slots.acquire(blocking=False):
+                raise sdk.issues.Timeout("Сессии YDB ещё подключаются")
+            opened = Future()
+
+            def open_session():
+                try:
+                    session = DeadlineSession(self._driver, settings=self._query_client_settings)
+                    session.attach_deadline = deadline
+                    self._metrics.attach(session)
+                    with self._metrics.measure_create():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise sdk.issues.Timeout("Истекло время создания сессии YDB")
+                        session.create(settings=sdk.BaseRequestSettings().with_timeout(remaining))
+                    opened.set_result(session)
+                except Exception as error:
+                    opened.set_exception(error)
+                finally:
+                    self.opening_slots.release()
+
+            def close_late_session(result):
+                if result.exception() is None:
+                    result.result()._close_session(invalidate=True)
+
+            # Session setup can also wait for credentials before the SDK starts an RPC.
+            try:
+                Thread(target=open_session, daemon=True).start()
+            except RuntimeError as error:
+                self.opening_slots.release()
+                raise sdk.issues.Timeout("Не удалось начать подключение сессии YDB") from error
+            try:
+                ready = opened.result(timeout=max(0, deadline - time.monotonic()))
+            except FutureTimeout as error:
+                opened.add_done_callback(close_late_session)
+                raise sdk.issues.Timeout("Истекло время подключения сессии YDB") from error
+            if time.monotonic() >= deadline:
+                ready._close_session(invalidate=True)
+                raise sdk.issues.Timeout("Истекло время подключения сессии YDB")
+            return ready
+
+    return DeadlineSessionPool(driver, size=2)
 
 
 @lru_cache(maxsize=1)
@@ -163,7 +256,7 @@ def ydb_state():
     except Exception:
         driver.stop()
         raise
-    return YdbState(ydb.QuerySessionPool(driver, size=2), ydb)
+    return YdbState(query_session_pool(ydb, driver), ydb)
 
 
 def snapshot_pair(directory):

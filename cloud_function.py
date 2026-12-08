@@ -9,7 +9,7 @@ import time
 
 from billing import Billing
 from chat import Chat
-from cloud_state import MAX_ARCHIVE, StateUnavailable, restore_pair, snapshot_pair, ydb_state
+from cloud_state import MAX_ARCHIVE, StateUnavailable, restore_pair, retry_state_change, snapshot_pair, ydb_state
 from lifepay import LifePay
 from ops import DATABASES, invalidate_telegram_actions, verify_databases
 from pilot import Config, bind_accounts, bind_transport, verify_existing_pair
@@ -21,6 +21,7 @@ EFFECT_TIMEOUT = 38
 # Leave the final 10 seconds of the 60-second invocation for the checkpoint and lease release.
 TELEGRAM_IO_TIMEOUT = 50
 TELEGRAM_RECOVERY_TIMEOUT = 55
+TELEGRAM_RELEASE_TIMEOUT = 59
 
 
 def classify(event):
@@ -65,7 +66,9 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
             raise ValueError("Инициализация требует паузы выдачи и отсутствия одноразового разрешения")
         if initialize:
             state.create_schema()
-        with state.lease(initialize=initialize, retry_busy=operation == "telegram") as (holder, data):
+        release_deadline = deadline + TELEGRAM_RELEASE_TIMEOUT - EFFECT_TIMEOUT if operation == "telegram" else None
+        with state.lease(initialize=initialize, retry_busy=operation == "telegram",
+                         release_deadline=release_deadline) as (holder, data):
             needs_seed = initialize and not data
             if importing:
                 if data:
@@ -102,12 +105,7 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
             def restore_reply_checkpoint():
                 snapshot = snapshot_pair(directory)
                 end = deadline + TELEGRAM_RECOVERY_TIMEOUT - EFFECT_TIMEOUT
-                first_attempt = (time.monotonic() + end) / 2
-                try:
-                    state.save(holder, snapshot, deadline=first_attempt)
-                except Exception:
-                    # Preserve time for a second save of the same snapshot under the same lease.
-                    state.save(holder, snapshot, deadline=end)
+                retry_state_change(lambda limit: state.save(holder, snapshot, deadline=limit), end)
 
             billing = Billing(bills, config.ttl, clock=clock, provider=provider, staff=config.staff,
                               transaction_history=config.transaction_history, issuance_paused=config.issuance_paused,
@@ -128,11 +126,11 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 check_deadline()
                 try:
                     bot.process_update(event)
-                except TelegramNotSent:
-                    restore_reply_checkpoint()
-                    raise
-                except TelegramAPIError:
-                    checkpoint()
+                except TelegramAPIError as error:
+                    if isinstance(error, TelegramNotSent) or error.code == 429:
+                        restore_reply_checkpoint()
+                    else:
+                        checkpoint()
                     raise
             elif operation == "timer":
                 provider_answered = billing.sync(stop_requested=lambda: time.monotonic() >= deadline)

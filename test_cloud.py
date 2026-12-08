@@ -1,6 +1,7 @@
 """Cloud invocation, durability boundaries and release packaging with synthetic data."""
 from base64 import b64encode
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from concurrent.futures import TimeoutError as AttachTimeout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
 from hashlib import sha256
@@ -9,6 +10,7 @@ import json
 from pathlib import Path
 from socket import timeout as SocketTimeout
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -18,13 +20,13 @@ from zipfile import ZipFile
 
 from billing import AMOUNTS, DESCRIPTION
 from cloud_function import TIMER, classify, handler, run
-from cloud_state import StateBusy, StateUnavailable, YdbState, restore_pair, snapshot_pair
+from cloud_state import StateBusy, StateUnavailable, YdbState, query_session_pool, restore_pair, snapshot_pair
 from database import connection
 from ops import backup
 from scripts.cloud_package import MODULES, package, prepare_import, verify_version
 from scripts.deploy_cloud import (CREATE_VERSION_METADATA, DeploymentError, FUNCTIONS, exchange, publish, request,
                                   select_candidate, version_creation_key)
-from telegram_transport import TelegramNotSent
+from telegram_transport import TelegramAPIError, TelegramNotSent
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
 
 
@@ -38,7 +40,7 @@ class MemoryState:
         pass
 
     @contextmanager
-    def lease(self, *, initialize=False, retry_busy=False):
+    def lease(self, *, initialize=False, retry_busy=False, release_deadline=None):
         if self.holder is not None or (not initialize and not self.data):
             raise StateUnavailable("State unavailable")
         holder = self.holder = object()
@@ -128,7 +130,9 @@ class CloudTest(unittest.TestCase):
         holder = acquire.call_args.args[0]
         self.assertEqual(acquire.call_args_list, [call(holder, initialize=False), call(holder, initialize=False)])
         sleep.assert_called_once_with(1)
-        release.assert_called_once_with(holder)
+        release.assert_called_once()
+        self.assertEqual(release.call_args.args, (holder,))
+        self.assertIn("deadline", release.call_args.kwargs)
         self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery", "editMessageText"])
 
     def test_route_probe_time_counts_towards_report_deadline(self):
@@ -205,7 +209,7 @@ class CloudTest(unittest.TestCase):
         self.invoke(update)
         self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
 
-    def test_start_retries_the_recovery_checkpoint_after_its_first_failure(self):
+    def test_start_retries_the_recovery_checkpoint_after_a_short_outage(self):
         self.invoke({"operation": "initialize"})
         update = self.telegram(OWNER)
         elapsed = 36
@@ -213,27 +217,115 @@ class CloudTest(unittest.TestCase):
         attempts = []
         deadlines = []
 
-        def fail_first_recovery(holder, data, *, deadline=None):
+        def short_outage(holder, data, *, deadline=None):
             nonlocal elapsed
             attempts.append((holder, data))
             deadlines.append(deadline)
-            if len(attempts) == 2:
+            if len(attempts) > 1 and elapsed < 39.6:
                 raise StateUnavailable("Synthetic failed recovery checkpoint")
             save(holder, data)
-            elapsed = 39
+            if len(attempts) == 1:
+                elapsed = 39
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
 
         with patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
-                patch.object(self.state, "save", side_effect=fail_first_recovery), self.assertRaises(TelegramNotSent):
+                patch("cloud_state.time.sleep", side_effect=wait) as sleep, \
+                patch.object(self.state, "save", side_effect=short_outage), self.assertRaises(TelegramNotSent):
             run(update, "telegram", self.state, self.settings, self.api, self.provider,
                 login=self.login, clock=lambda: self.now, deadline=38)
 
-        self.assertEqual(len(attempts), 3)
-        self.assertEqual(attempts[1], attempts[2])
-        self.assertEqual(deadlines, [38, 47, 55])
+        self.assertEqual(attempts[1:], [attempts[1]] * 3)
+        self.assertEqual(sleep.call_args_list, [call(0.25), call(0.5)])
+        self.assertEqual(deadlines, [38, 47, 47.125, 47.375])
         self.assertEqual(self.api.history, [])
         self.invoke(update)
         self.invoke(update)
         self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+
+    def test_telegram_rate_limit_uses_the_recovery_checkpoint(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        self.api.failure = TelegramAPIError(429, retry_after=1)
+        save = self.state.save
+        attempts = []
+
+        def fail_first_recovery(holder, data, *, deadline=None):
+            attempts.append((holder, data))
+            if len(attempts) == 2:
+                raise StateUnavailable("Synthetic failed recovery checkpoint")
+            save(holder, data)
+
+        with patch("cloud_state.time.sleep") as sleep, \
+                patch.object(self.state, "save", side_effect=fail_first_recovery), self.assertRaises(TelegramAPIError) as failed:
+            self.invoke(update)
+
+        self.assertEqual(failed.exception.code, 429)
+        self.assertEqual(attempts[1:], [attempts[1]] * 2)
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"] * 2)
+
+    def test_session_attach_uses_the_time_left_after_creation(self):
+        elapsed = 10
+        timeouts = []
+        closed = Event()
+
+        class Session:
+            def __init__(self, driver, *, settings):
+                pass
+
+            def create(self, *, settings):
+                nonlocal elapsed
+                timeouts.append(settings.timeout)
+                elapsed += 0.75
+                return self._attach()
+
+            def _attach(self, first_resp_timeout=600):
+                timeouts.append(first_resp_timeout)
+                raise AttachTimeout
+
+            def _close_session(self, *, invalidate):
+                if invalidate:
+                    closed.set()
+
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                              issues=SimpleNamespace(Timeout=TimeoutError))
+        with patch("cloud_state.time.monotonic", side_effect=lambda: elapsed), self.assertRaises(TimeoutError):
+            query_session_pool(sdk, None)._create_new_session(2)
+        self.assertEqual(timeouts, [2, 1.25])
+
+        started = Event()
+        unblock = Event()
+
+        def delayed_create(session, *, settings):
+            started.set()
+            unblock.wait(2)
+            return session
+
+        with patch.object(Session, "create", delayed_create):
+            try:
+                with self.assertRaises(TimeoutError):
+                    query_session_pool(sdk, None)._create_new_session(0.1)
+                self.assertTrue(started.wait(1))
+                self.assertFalse(closed.is_set())
+            finally:
+                unblock.set()
+                self.assertTrue(closed.wait(1))
 
     def test_lease_retries_busy_once_and_other_failures_never(self):
         state = YdbState(None, Mock())
