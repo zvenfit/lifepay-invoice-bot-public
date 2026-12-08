@@ -257,19 +257,22 @@ def query_session_pool(sdk, driver):
 
                 def open_session():
                     try:
-                        session = DeadlineSession(self._driver, settings=self._query_client_settings)
-                        session.attach_deadline = deadline
-                        self._metrics.attach(session)
-                        with self._metrics.measure_create():
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise sdk.issues.Timeout("Истекло время создания сессии YDB")
-                            session.create(settings=sdk.BaseRequestSettings().with_timeout(remaining))
-                        opened.set_result(session)
+                        try:
+                            session = DeadlineSession(self._driver, settings=self._query_client_settings)
+                            session.attach_deadline = deadline
+                            self._metrics.attach(session)
+                            with self._metrics.measure_create():
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise sdk.issues.Timeout("Истекло время создания сессии YDB")
+                                session.create(settings=sdk.BaseRequestSettings().with_timeout(remaining))
+                        finally:
+                            # Publish completion only after a replacement can take this slot.
+                            self.opening_slots.release()
                     except Exception as error:
                         opened.set_exception(error)
-                    finally:
-                        self.opening_slots.release()
+                    else:
+                        opened.set_result(session)
 
                 try:
                     Thread(target=open_session, daemon=True).start()
@@ -294,21 +297,36 @@ def query_session_pool(sdk, driver):
                     spare = start_opening()
                     if spare is not None:
                         attempts.add(spare)
-                pending = attempts
+                pending = attempts.copy()
+                replace_at = None
+                # Replace a retired opening immediately, then back off if replacements keep retiring.
+                backoff = 0
                 while pending:
-                    completed, pending = wait(pending, timeout=max(0, deadline - time.monotonic()),
+                    wake_at = deadline if replace_at is None else min(deadline, replace_at)
+                    completed, pending = wait(pending, timeout=max(0, wake_at - time.monotonic()),
                                               return_when=FIRST_COMPLETED)
-                    if not completed or time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    if now >= deadline:
                         raise sdk.issues.Timeout("Истекло время подключения сессии YDB")
                     for opened in completed:
                         error = opened.exception()
-                        if error is not None:
-                            continue
-                        session = opened.result()
-                        if session.is_active:
-                            winner = opened
-                            return session
-                        error = sdk.issues.BadSession("Сессия YDB закрылась при подключении")
+                        if error is None:
+                            session = opened.result()
+                            if session.is_active:
+                                winner = opened
+                                return session
+                            error = sdk.issues.BadSession("Сессия YDB закрылась при подключении")
+                        if isinstance(error, sdk.issues.BadSession) and replace_at is None:
+                            replace_at = now + backoff
+                    if pending and replace_at is not None and now >= replace_at:
+                        replacement = start_opening()
+                        backoff = min(max(0.25, backoff * 2), 1)
+                        if replacement is None:
+                            replace_at = now + backoff
+                        else:
+                            attempts.add(replacement)
+                            pending.add(replacement)
+                            replace_at = None
                 raise error
             finally:
                 for opened in attempts:

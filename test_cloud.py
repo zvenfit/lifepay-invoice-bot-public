@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from socket import timeout as SocketTimeout
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, call, patch
@@ -515,8 +515,8 @@ class CloudTest(unittest.TestCase):
                         opened.append(self)
                         if index == 1:
                             both_started.set()
-                            if spare_inactive:
-                                return self
+                        if spare_inactive and index != 0:
+                            return self
                         gate = both_started if index == winner else unblock
                         if spare_inactive:
                             gate = spare_checked
@@ -540,6 +540,68 @@ class CloudTest(unittest.TestCase):
                 finally:
                     unblock.set()
                 self.assertTrue(closed.wait(1))
+
+    def test_timed_checkout_reuses_slot_after_inactive_spares(self):
+        sessions = []
+        opening = 0
+        peak_opening = 0
+        lock = Lock()
+        unblock_primary = Event()
+        primary_closed = Event()
+
+        class BadSession(Exception):
+            pass
+
+        class Session:
+            def __init__(self, driver, *, settings):
+                self.is_active = False
+
+            def create(self, *, settings):
+                nonlocal opening, peak_opening
+                with lock:
+                    self.index = len(sessions)
+                    sessions.append(self)
+                    opening += 1
+                    peak_opening = max(peak_opening, opening)
+                try:
+                    if self.index == 0:
+                        unblock_primary.wait(3)
+                    if self.index == 2:
+                        raise BadSession()
+                    self.is_active = self.index in (0, 3)
+                    return self
+                finally:
+                    with lock:
+                        opening -= 1
+
+            def _close_session(self, *, invalidate):
+                self.is_active = False
+                if self.index == 0:
+                    primary_closed.set()
+
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                              issues=SimpleNamespace(Timeout=TimeoutError, BadSession=BadSession))
+        try:
+            ready = query_session_pool(sdk, None)._create_new_session(1.5)
+            self.assertIs(ready, sessions[3])
+            self.assertTrue(ready.is_active)
+            self.assertEqual(len(sessions), 4)
+            self.assertEqual(peak_opening, 2)
+            self.assertEqual({session.attach_deadline for session in sessions}, {ready.attach_deadline})
+            self.assertFalse(primary_closed.is_set())
+        finally:
+            unblock_primary.set()
+        self.assertTrue(primary_closed.wait(1))
 
     def test_all_cloud_operations_bound_schema_checkout_checkpoints_and_release(self):
         with patch("cloud_state.time.monotonic", return_value=0), \
