@@ -14,10 +14,16 @@ from lifepay import LifePay
 from ops import DATABASES, invalidate_telegram_actions, verify_databases
 from pilot import Config, bind_accounts, bind_transport, verify_existing_pair
 from telegram_bot import TelegramBot, private_event, update_number
-from telegram_transport import TelegramAPI, TelegramAPIError
+from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 
 TIMER = "yandex.cloud.events.serverless.triggers.TimerMessage"
 EFFECT_TIMEOUT = 38
+# Leave the final 10 seconds of the 60-second invocation for the checkpoint and lease release.
+TELEGRAM_IO_TIMEOUT = 50
+
+
+class EffectDeadlineExceeded(StateUnavailable):
+    pass
 
 
 def classify(event):
@@ -48,7 +54,7 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
 
     def check_deadline():
         if time.monotonic() >= deadline:
-            raise StateUnavailable("Истекло время подготовки внешнего запроса")
+            raise EffectDeadlineExceeded("Истекло время подготовки внешнего запроса")
 
     if operation == "telegram":
         check_deadline()
@@ -111,7 +117,7 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 try:
                     bot.process_update(event)
                 except TelegramAPIError:
-                    # Explicit refusals can put a claimed reply back in the queue.
+                    # A reply known not to have been accepted may be back in the queue.
                     checkpoint()
                     raise
             elif operation == "timer":
@@ -132,7 +138,10 @@ class CheckpointedTelegram:
 
     def call(self, method, params):
         if method in ("sendMessage", "editMessageText"):
-            self.before_effect()
+            try:
+                self.before_effect()
+            except EffectDeadlineExceeded:
+                raise TelegramNotSent() from None
         return self.api.call(method, params)
 
 
@@ -165,7 +174,9 @@ def handler(event, context):
               or settings.get("approved_issue") is not None):
             raise ValueError("Рабочей выдаче нужно явное снятие паузы в конфигурации")
         fallback_ipv4 = os.environ.get("ZVENFIT_TELEGRAM_API_FALLBACK_IPV4")
-        api = TelegramAPI(os.environ["ZVENFIT_TELEGRAM_BOT_TOKEN"], fallback_ipv4=fallback_ipv4)
+        transport_deadline = started + TELEGRAM_IO_TIMEOUT if operation == "telegram" else None
+        api = TelegramAPI(os.environ["ZVENFIT_TELEGRAM_BOT_TOKEN"], fallback_ipv4=fallback_ipv4,
+                          deadline=transport_deadline)
         login = os.environ["ZVENFIT_LIFEPAY_LOGIN"].strip()
         provider = LifePay(login, os.environ["ZVENFIT_LIFEPAY_API_KEY"].strip())
         state = ydb_state()

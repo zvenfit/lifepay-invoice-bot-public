@@ -24,6 +24,7 @@ from ops import backup
 from scripts.cloud_package import MODULES, package, prepare_import, verify_version
 from scripts.deploy_cloud import (CREATE_VERSION_METADATA, DeploymentError, FUNCTIONS, exchange, publish, request,
                                   select_candidate, version_creation_key)
+from telegram_transport import TelegramNotSent
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
 
 
@@ -161,6 +162,27 @@ class CloudTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Облачный вызов не завершён"):
                 handler(report, None)
         self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+
+    def test_start_keeps_the_reply_when_the_checkpoint_crosses_the_deadline(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        elapsed = 36
+        save = self.state.save
+
+        def slow_checkpoint(holder, data):
+            nonlocal elapsed
+            save(holder, data)
+            elapsed = 39
+
+        with patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
+                patch.object(self.state, "save", side_effect=slow_checkpoint), self.assertRaises(TelegramNotSent):
+            run(update, "telegram", self.state, self.settings, self.api, self.provider,
+                login=self.login, clock=lambda: self.now, deadline=38)
+
+        self.assertEqual(self.api.history, [])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
 
     def test_lease_retries_busy_once_and_other_failures_never(self):
         state = YdbState(None, Mock())

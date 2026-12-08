@@ -14,7 +14,7 @@ from pathlib import Path
 from billing import Denied, rubles
 from chat import CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, button, field, screen
 from database import connection
-from telegram_transport import TelegramAPI, TelegramAPIError
+from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 
 UPDATE_RETENTION = 2 * 86400  # Telegram queues unconfirmed updates for up to 24 hours.
 BUTTON_TTL = 30 * 86400
@@ -246,7 +246,7 @@ class TelegramBot:
             self.api.call("sendMessage", payload)
             return True
         except TelegramAPIError as error:
-            if error.code == 429:  # Explicit refusal before Telegram accepted the message.
+            if isinstance(error, TelegramNotSent) or error.code == 429:
                 with connection(self.path, write=True) as db:
                     db.execute("UPDATE telegram_updates SET reply=? WHERE update_id=?", (reply, uid))
             raise
