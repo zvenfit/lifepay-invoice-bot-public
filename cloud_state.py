@@ -65,17 +65,20 @@ class StateLeaseLost(StateUnavailable):
     pass
 
 
+def state_time_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise StateUnavailable("Истекло время записи состояния")
+    return remaining
+
+
 def retry_state_change(operation, deadline):
     delay = 0.25
     while True:
-        now = time.monotonic()
-        if now >= deadline:
-            raise StateUnavailable("Истекло время записи состояния")
-        # A slow attempt should leave time for another one when the window allows it.
-        attempt_deadline = min(deadline, now + max(1, (deadline - now) / 2))
+        state_time_remaining(deadline)
         try:
-            return operation(attempt_deadline)
-        except StateLeaseLost:
+            return operation(deadline)
+        except StateUnavailable:
             raise
         except Exception:
             if time.monotonic() + delay >= deadline:
@@ -98,9 +101,7 @@ class YdbState:
     def request_settings(self, deadline):
         if deadline is None:
             return self.settings
-        timeout = min(self.settings.timeout, deadline - time.monotonic())
-        if timeout <= 0:
-            raise StateUnavailable("Истекло время записи состояния")
+        timeout = min(self.settings.timeout, state_time_remaining(deadline))
         return (self.sdk.BaseRequestSettings().with_timeout(timeout)
                 .with_operation_timeout(min(self.settings.operation_timeout, timeout)))
 
@@ -119,29 +120,28 @@ class YdbState:
         if deadline is None:
             retries = self.retries()
         else:
-            # The caller divides the time between attempts. Avoid the SDK's additional backoff.
-            timeout = self.request_settings(deadline).timeout
-            retries = self.sdk.RetrySettings(max_retries=0, max_session_acquire_timeout=timeout)
+            # Session setup and the transaction share the caller's deadline.
+            retries = self.sdk.RetrySettings(max_retries=0, max_session_acquire_timeout=state_time_remaining(deadline))
         return self.pool.retry_operation_sync(operation, retry_settings=retries)
 
     def commit(self, tx, query, parameters=None, *, deadline=None):
         with tx.execute(query, parameters, commit_tx=True, settings=self.request_settings(deadline)) as result:
             list(result)
 
-    def acquire(self, holder, *, initialize=False):
+    def acquire(self, holder, *, initialize=False, deadline=None):
         def acquire_row(tx, row):
             now = int(self.clock())
             if row is not None and row.holder == holder and row.leased_until > now:
-                tx.rollback(settings=self.settings)
+                tx.rollback(settings=self.request_settings(deadline))
                 return row.snapshot  # The response to a committed acquisition was lost.
             if row is not None and row.leased_until > now:
                 raise StateBusy("Состояние занято другой функцией")
             if not initialize and (row is None or not row.snapshot):
                 raise StateUnavailable("Рабочее состояние YDB не инициализировано")
             parameters = {"$holder": holder, "$until": now + LEASE_SECONDS}
-            self.commit(tx, SET_LEASE if row is None else CHANGE_LEASE, parameters)
+            self.commit(tx, SET_LEASE if row is None else CHANGE_LEASE, parameters, deadline=deadline)
             return row.snapshot if row is not None else b""
-        return self.change(acquire_row, READ)
+        return self.change(acquire_row, READ, deadline=deadline)
 
     def save(self, holder, snapshot, *, deadline=None):
         def save_row(tx, row):
@@ -159,23 +159,41 @@ class YdbState:
         self.change(release_row, deadline=deadline)
 
     @contextmanager
-    def lease(self, *, initialize=False, retry_busy=False, release_deadline=None):
+    def lease(self, *, initialize=False, retry_busy=False, acquire_deadline=None, release_deadline=None):
         holder = uuid4().hex
-        try:
-            snapshot = self.acquire(holder, initialize=initialize)
-        except StateBusy:
-            if not retry_busy:
-                raise
-            # No Telegram event or external effect has been processed yet.
-            time.sleep(BUSY_RETRY_DELAY)
-            snapshot = self.acquire(holder, initialize=initialize)
-        try:
-            yield holder, snapshot
-        finally:
+
+        def acquire_snapshot():
+            if acquire_deadline is None:
+                return self.acquire(holder, initialize=initialize)
+            return retry_state_change(lambda deadline: self.acquire(holder, initialize=initialize, deadline=deadline),
+                                      acquire_deadline)
+
+        def release_holder():
             if release_deadline is None:
                 self.release(holder)
             else:
                 retry_state_change(lambda deadline: self.release(holder, deadline=deadline), release_deadline)
+
+        try:
+            try:
+                snapshot = acquire_snapshot()
+            except StateBusy:
+                if not retry_busy:
+                    raise
+                # No Telegram event or external effect has been processed yet.
+                time.sleep(BUSY_RETRY_DELAY)
+                snapshot = acquire_snapshot()
+        except StateBusy:
+            raise
+        except Exception:
+            if acquire_deadline is not None:
+                # A failed acquisition may have committed; release only if it still owns the row.
+                release_holder()
+            raise
+        try:
+            yield holder, snapshot
+        finally:
+            release_holder()
 
 
 def query_session_pool(sdk, driver):
@@ -197,8 +215,10 @@ def query_session_pool(sdk, driver):
             self.opening_slots = BoundedSemaphore(size)
 
         def _create_new_session(self, timeout):
-            deadline = time.monotonic() + (5 if timeout is None else timeout)
-            if timeout is not None and timeout <= 0:
+            if timeout is None:
+                return super()._create_new_session(timeout)
+            deadline = time.monotonic() + timeout
+            if timeout <= 0:
                 raise sdk.issues.Timeout("Истекло время создания сессии YDB")
             if not self.opening_slots.acquire(blocking=False):
                 raise sdk.issues.Timeout("Сессии YDB ещё подключаются")

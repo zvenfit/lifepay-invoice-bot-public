@@ -20,7 +20,7 @@ TIMER = "yandex.cloud.events.serverless.triggers.TimerMessage"
 EFFECT_TIMEOUT = 38
 # Leave the final 10 seconds of the 60-second invocation for the checkpoint and lease release.
 TELEGRAM_IO_TIMEOUT = 50
-TELEGRAM_RECOVERY_TIMEOUT = 55
+TELEGRAM_CHECKPOINT_TIMEOUT = 55
 TELEGRAM_RELEASE_TIMEOUT = 59
 
 
@@ -66,9 +66,12 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
             raise ValueError("Инициализация требует паузы выдачи и отсутствия одноразового разрешения")
         if initialize:
             state.create_schema()
-        release_deadline = deadline + TELEGRAM_RELEASE_TIMEOUT - EFFECT_TIMEOUT if operation == "telegram" else None
-        with state.lease(initialize=initialize, retry_busy=operation == "telegram",
-                         release_deadline=release_deadline) as (holder, data):
+        telegram_operation = operation == "telegram"
+        acquire_deadline = deadline if telegram_operation else None
+        checkpoint_deadline = deadline + TELEGRAM_CHECKPOINT_TIMEOUT - EFFECT_TIMEOUT if telegram_operation else None
+        release_deadline = deadline + TELEGRAM_RELEASE_TIMEOUT - EFFECT_TIMEOUT if telegram_operation else None
+        with state.lease(initialize=initialize, retry_busy=telegram_operation,
+                         acquire_deadline=acquire_deadline, release_deadline=release_deadline) as (holder, data):
             needs_seed = initialize and not data
             if importing:
                 if data:
@@ -90,22 +93,21 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
             elif not initialize:
                 raise StateUnavailable("Рабочее состояние YDB не инициализировано")
 
-            def checkpoint():
-                state.save(holder, snapshot_pair(directory))
+            def checkpoint(*, save_deadline=None):
+                snapshot = snapshot_pair(directory)
+                if save_deadline is None:
+                    state.save(holder, snapshot)
+                else:
+                    retry_state_change(lambda limit: state.save(holder, snapshot, deadline=limit), save_deadline)
 
             def before_effect():
-                checkpoint()
+                checkpoint(save_deadline=acquire_deadline)
                 check_deadline()
 
             def before_telegram_effect():
                 check_deadline()
                 state.save(holder, snapshot_pair(directory), deadline=deadline)
                 check_deadline()
-
-            def restore_reply_checkpoint():
-                snapshot = snapshot_pair(directory)
-                end = deadline + TELEGRAM_RECOVERY_TIMEOUT - EFFECT_TIMEOUT
-                retry_state_change(lambda limit: state.save(holder, snapshot, deadline=limit), end)
 
             billing = Billing(bills, config.ttl, clock=clock, provider=provider, staff=config.staff,
                               transaction_history=config.transaction_history, issuance_paused=config.issuance_paused,
@@ -126,15 +128,14 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 check_deadline()
                 try:
                     bot.process_update(event)
-                except TelegramAPIError as error:
-                    if isinstance(error, TelegramNotSent) or error.code == 429:
-                        restore_reply_checkpoint()
-                    else:
-                        checkpoint()
+                except TelegramAPIError:
+                    # Preserve the bot's decision about retrying this reply before releasing the lease.
+                    checkpoint(save_deadline=checkpoint_deadline)
                     raise
+                checkpoint(save_deadline=checkpoint_deadline)
             elif operation == "timer":
                 provider_answered = billing.sync(stop_requested=lambda: time.monotonic() >= deadline)
-            if needs_seed or operation in ("telegram", "timer") or (checking_approval and billing.approval_added):
+            if needs_seed or operation == "timer" or (checking_approval and billing.approval_added):
                 checkpoint()
     if provider_answered is False:
         raise StateUnavailable("LIFE PAY не вернул корректных статусов")
