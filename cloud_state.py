@@ -7,7 +7,7 @@ from pathlib import Path
 import os
 import sqlite3
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore, Thread
+from threading import Lock, Thread
 import time
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -85,6 +85,21 @@ def retry_state_change(operation, deadline, *, retryable):
             delay = min(delay * 2, 1)
 
 
+def retryable_ydb_error(sdk, error):
+    if isinstance(error, StateUnavailable):
+        return False
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+    issues = sdk.issues
+    if not isinstance(error, issues.Error):
+        return False
+    # The SDK discards a busy session so the next attempt can use a fresh checkout.
+    if isinstance(error, (issues.Timeout, issues.DeadlineExceed, issues.Cancelled, issues.SessionBusy)):
+        return True
+    settings = sdk.RetrySettings(idempotent=True)
+    return sdk._errors.check_retriable_error(error, settings, 0).is_retriable
+
+
 class YdbState:
     def __init__(self, pool, sdk, clock=time.time):
         self.pool, self.sdk, self.clock = pool, sdk, clock
@@ -108,17 +123,7 @@ class YdbState:
         return self.sdk.RetrySettings(max_retries=0, max_session_acquire_timeout=state_time_remaining(deadline))
 
     def retryable(self, error):
-        if isinstance(error, StateUnavailable):
-            return False
-        if isinstance(error, (ConnectionError, TimeoutError)):
-            return True
-        issues = self.sdk.issues
-        if not isinstance(error, issues.Error):
-            return False
-        # The SDK discards a busy session so the next attempt can use a fresh checkout.
-        if isinstance(error, (issues.Timeout, issues.DeadlineExceed, issues.Cancelled, issues.SessionBusy)):
-            return True
-        return self.sdk._errors.check_retriable_error(error, self.retries(), 0).is_retriable
+        return retryable_ydb_error(self.sdk, error)
 
     def request_settings(self, deadline):
         if deadline is None:
@@ -241,7 +246,9 @@ def query_session_pool(sdk, driver):
     class DeadlineSessionPool(sdk.QuerySessionPool):
         def __init__(self, driver, *, size):
             super().__init__(driver, size=size)
-            self.opening_slots = BoundedSemaphore(size)
+            self.opening_limit = size
+            self.opening = set()
+            self.opening_lock = Lock()
 
         def _create_new_session(self, timeout):
             if timeout is None:
@@ -251,9 +258,13 @@ def query_session_pool(sdk, driver):
                 raise sdk.issues.Timeout("Истекло время создания сессии YDB")
 
             def start_opening():
-                if time.monotonic() >= deadline or not self.opening_slots.acquire(blocking=False):
-                    return None
-                opened = Future()
+                with self.opening_lock:
+                    if time.monotonic() >= deadline:
+                        return None, set()
+                    if len(self.opening) >= self.opening_limit:
+                        return None, self.opening.copy()
+                    opened = Future()
+                    self.opening.add(opened)
 
                 def open_session():
                     try:
@@ -268,65 +279,73 @@ def query_session_pool(sdk, driver):
                                 session.create(settings=sdk.BaseRequestSettings().with_timeout(remaining))
                         finally:
                             # Publish completion only after a replacement can take this slot.
-                            self.opening_slots.release()
-                    except Exception as error:
+                            with self.opening_lock:
+                                self.opening.remove(opened)
+                    except BaseException as error:
                         opened.set_exception(error)
                     else:
                         opened.set_result(session)
 
                 try:
                     Thread(target=open_session, daemon=True).start()
-                except RuntimeError:
-                    self.opening_slots.release()
-                    return None
-                return opened
+                except RuntimeError as error:
+                    with self.opening_lock:
+                        self.opening.remove(opened)
+                    opened.set_exception(error)
+                    return None, set()
+                return opened, set()
 
             def close_late_session(result):
                 if result.exception() is None:
                     result.result()._close_session(invalidate=True)
 
-            first = start_opening()
+            first, _ = start_opening()
             if first is None:
                 raise sdk.issues.Timeout("Нет доступной попытки подключения сессии YDB")
             attempts = {first}
+            occupying_slots = set()
             winner = None
             try:
                 # If setup stalls, try a spare session without cutting off a healthy first connection.
                 completed, _ = wait(attempts, timeout=max(0, deadline - time.monotonic()) / 2)
                 if not completed:
-                    spare = start_opening()
+                    spare, occupying_slots = start_opening()
                     if spare is not None:
                         attempts.add(spare)
                 pending = attempts.copy()
                 replace_at = None
-                # Replace a retired opening immediately, then back off if replacements keep retiring.
+                # Replace failed openings promptly, then back off on repeated failures.
                 backoff = 0
                 while pending:
                     wake_at = deadline if replace_at is None else min(deadline, replace_at)
-                    completed, pending = wait(pending, timeout=max(0, wake_at - time.monotonic()),
-                                              return_when=FIRST_COMPLETED)
+                    completed, _ = wait(pending | occupying_slots, timeout=max(0, wake_at - time.monotonic()),
+                                        return_when=FIRST_COMPLETED)
                     now = time.monotonic()
                     if now >= deadline:
                         raise sdk.issues.Timeout("Истекло время подключения сессии YDB")
+                    if completed & occupying_slots:
+                        occupying_slots.clear()
+                        replace_at = now
+                    completed &= pending
+                    pending -= completed
                     for opened in completed:
                         error = opened.exception()
-                        if error is None:
+                        inactive = error is None
+                        if inactive:
                             session = opened.result()
                             if session.is_active:
                                 winner = opened
                                 return session
                             error = sdk.issues.BadSession("Сессия YDB закрылась при подключении")
-                        if isinstance(error, sdk.issues.BadSession) and replace_at is None:
+                        if pending and replace_at is None and (inactive or retryable_ydb_error(sdk, error)):
                             replace_at = now + backoff
                     if pending and replace_at is not None and now >= replace_at:
-                        replacement = start_opening()
+                        replacement, occupying_slots = start_opening()
                         backoff = min(max(0.25, backoff * 2), 1)
-                        if replacement is None:
-                            replace_at = now + backoff
-                        else:
+                        if replacement is not None:
                             attempts.add(replacement)
                             pending.add(replacement)
-                            replace_at = None
+                        replace_at = now + backoff if replacement is None and not occupying_slots else None
                 raise error
             finally:
                 for opened in attempts:

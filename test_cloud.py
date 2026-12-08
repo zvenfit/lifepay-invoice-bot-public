@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from socket import timeout as SocketTimeout
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Event, Lock, Timer
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, call, patch
@@ -541,7 +541,7 @@ class CloudTest(unittest.TestCase):
                     unblock.set()
                 self.assertTrue(closed.wait(1))
 
-    def test_timed_checkout_reuses_slot_after_inactive_spares(self):
+    def test_timed_checkout_reuses_slot_after_inactive_and_expired_spares(self):
         sessions = []
         opening = 0
         peak_opening = 0
@@ -549,7 +549,13 @@ class CloudTest(unittest.TestCase):
         unblock_primary = Event()
         primary_closed = Event()
 
-        class BadSession(Exception):
+        class YdbError(Exception):
+            pass
+
+        class BadSession(YdbError):
+            pass
+
+        class SessionExpired(YdbError):
             pass
 
         class Session:
@@ -567,7 +573,7 @@ class CloudTest(unittest.TestCase):
                     if self.index == 0:
                         unblock_primary.wait(3)
                     if self.index == 2:
-                        raise BadSession()
+                        raise SessionExpired()
                     self.is_active = self.index in (0, 3)
                     return self
                 finally:
@@ -589,8 +595,13 @@ class CloudTest(unittest.TestCase):
         def request_settings():
             return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
 
+        issues = SimpleNamespace(Error=YdbError, Timeout=TimeoutError, BadSession=BadSession,
+                                 SessionExpired=SessionExpired, DeadlineExceed=TimeoutError,
+                                 Cancelled=TimeoutError, SessionBusy=TimeoutError)
         sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
-                              issues=SimpleNamespace(Timeout=TimeoutError, BadSession=BadSession))
+                              issues=issues, RetrySettings=Mock(), _errors=Mock())
+        sdk._errors.check_retriable_error.side_effect = (
+            lambda error, settings, attempt: SimpleNamespace(is_retriable=isinstance(error, SessionExpired)))
         try:
             ready = query_session_pool(sdk, None)._create_new_session(1.5)
             self.assertIs(ready, sessions[3])
@@ -602,6 +613,72 @@ class CloudTest(unittest.TestCase):
         finally:
             unblock_primary.set()
         self.assertTrue(primary_closed.wait(1))
+
+    def test_timed_checkout_wakes_when_previous_opening_releases_a_slot(self):
+        phase = 0
+        sessions = [[], []]
+        extra_started = Event()
+        release_extra = Event()
+        extra_closed = Event()
+        unblock_primary = Event()
+
+        class Session:
+            def __init__(self, driver, *, settings):
+                self.phase = phase
+                self.is_active = False
+
+            def create(self, *, settings):
+                opened = sessions[self.phase]
+                self.index = len(opened)
+                opened.append(self)
+                if self.phase == 0:
+                    if self.index == 0:
+                        extra_started.wait(3)
+                    elif self.index == 1:
+                        return self
+                    else:
+                        extra_started.set()
+                        release_extra.wait(3)
+                elif self.index == 0:
+                    unblock_primary.wait(3)
+                self.is_active = True
+                return self
+
+            def _close_session(self, *, invalidate=True):
+                self.is_active = False
+                if self.phase == 0 and self.index == 2:
+                    extra_closed.set()
+
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                              issues=SimpleNamespace(Timeout=TimeoutError, BadSession=RuntimeError))
+        pool = query_session_pool(sdk, None)
+        timer = Timer(0.65, release_extra.set)
+        try:
+            previous = pool._create_new_session(1.8)
+            self.assertIs(previous, sessions[0][0])
+            self.assertTrue(extra_started.is_set())
+            previous._close_session()
+            phase = 1
+            timer.start()
+            ready = pool._create_new_session(0.9)
+            self.assertIs(ready, sessions[1][1])
+            self.assertTrue(release_extra.is_set())
+            self.assertTrue(ready.is_active)
+            self.assertTrue(extra_closed.wait(1))
+        finally:
+            timer.cancel()
+            release_extra.set()
+            unblock_primary.set()
 
     def test_all_cloud_operations_bound_schema_checkout_checkpoints_and_release(self):
         with patch("cloud_state.time.monotonic", return_value=0), \
