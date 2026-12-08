@@ -351,6 +351,43 @@ class CloudTest(unittest.TestCase):
         self.invoke(update)
         self.assertEqual([method for method, _ in self.api.history], ["sendMessage"] * 2)
 
+    def test_reply_recovery_retries_a_busy_ydb_session(self):
+        class YdbError(Exception):
+            pass
+
+        class SessionBusy(YdbError):
+            pass
+
+        sdk = Mock()
+        sdk.issues = SimpleNamespace(Error=YdbError, Timeout=TimeoutError, DeadlineExceed=TimeoutError,
+                                     Cancelled=TimeoutError, SessionBusy=SessionBusy)
+        sdk._errors.check_retriable_error.return_value = SimpleNamespace(is_retriable=False)
+        classifier = YdbState(None, sdk)
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        self.api.failure = TelegramNotSent()
+        save = self.state.save
+        attempts = []
+
+        def busy_once_during_recovery(holder, snapshot, *, deadline=None):
+            attempts.append((holder, snapshot))
+            if len(attempts) == 2:
+                raise SessionBusy()
+            save(holder, snapshot)
+
+        with patch.object(self.state, "retryable", side_effect=classifier.retryable), \
+                patch.object(self.state, "save", side_effect=busy_once_during_recovery), \
+                patch("cloud_state.time.sleep") as sleep, self.assertRaises(TelegramNotSent):
+            self.invoke(update)
+
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual(attempts[1:], [attempts[1]] * 2)
+        self.assertFalse(classifier.retryable(StateBusy()))
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"] * 2)
+
     def test_session_attach_uses_the_time_left_after_creation(self):
         elapsed = 10
         timeouts = []
@@ -358,7 +395,7 @@ class CloudTest(unittest.TestCase):
 
         class Session:
             def __init__(self, driver, *, settings):
-                pass
+                self.is_active = False
 
             def create(self, *, settings):
                 nonlocal elapsed
@@ -372,6 +409,7 @@ class CloudTest(unittest.TestCase):
 
             def _close_session(self, *, invalidate):
                 if invalidate:
+                    self.is_active = False
                     closed.set()
 
         class Pool:
@@ -388,8 +426,11 @@ class CloudTest(unittest.TestCase):
         def request_settings():
             return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
 
+        class BadSession(Exception):
+            pass
+
         sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
-                              issues=SimpleNamespace(Timeout=TimeoutError))
+                              issues=SimpleNamespace(Timeout=TimeoutError, BadSession=BadSession))
         with patch("cloud_state.time.monotonic", side_effect=lambda: elapsed), self.assertRaises(TimeoutError):
             query_session_pool(sdk, None)._create_new_session(2)
         self.assertEqual(timeouts, [2, 1.25])
@@ -424,6 +465,7 @@ class CloudTest(unittest.TestCase):
             if first_resp_timeout < 3:
                 raise AttachTimeout
             elapsed += 3
+            session.is_active = True
             return session
 
         with patch.object(Session, "create", healthy_create), patch.object(Session, "_attach", healthy_attach), \
@@ -436,6 +478,9 @@ class CloudTest(unittest.TestCase):
                     self.assertEqual(timeouts, phases)
                     self.assertEqual(elapsed, 6)
 
+        with patch.object(Session, "create", return_value=None), self.assertRaises(BadSession):
+            query_session_pool(sdk, None)._create_new_session(1)
+
     def test_timed_checkout_selects_a_ready_session_if_either_opening_stalls(self):
         class Pool:
             def __init__(self, driver, *, size):
@@ -447,37 +492,51 @@ class CloudTest(unittest.TestCase):
         def request_settings():
             return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
 
-        for winner in (0, 1):
-            with self.subTest(winner=winner):
+        for winner, spare_inactive in ((0, False), (1, False), (0, True)):
+            with self.subTest(winner=winner, spare_inactive=spare_inactive):
                 opened = []
                 both_started = Event()
+                spare_checked = Event()
                 unblock = Event()
                 closed = Event()
 
                 class Session:
                     def __init__(self, driver, *, settings):
-                        pass
+                        self.active = False
+
+                    @property
+                    def is_active(self):
+                        if spare_inactive and self is opened[1]:
+                            spare_checked.set()
+                        return self.active
 
                     def create(self, *, settings):
                         index = len(opened)
                         opened.append(self)
                         if index == 1:
                             both_started.set()
+                            if spare_inactive:
+                                return self
                         gate = both_started if index == winner else unblock
+                        if spare_inactive:
+                            gate = spare_checked
                         gate.wait(2)
+                        self.active = True
                         return self
 
                     def _close_session(self, *, invalidate):
                         if invalidate:
+                            self.active = False
                             closed.set()
 
                 sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
-                                      issues=SimpleNamespace(Timeout=TimeoutError))
+                                      issues=SimpleNamespace(Timeout=TimeoutError, BadSession=RuntimeError))
                 try:
                     ready = query_session_pool(sdk, None)._create_new_session(0.5)
                     self.assertTrue(both_started.is_set())
                     self.assertIs(ready, opened[winner])
-                    self.assertFalse(closed.is_set())
+                    self.assertTrue(ready.is_active)
+                    self.assertEqual(closed.is_set(), spare_inactive)
                 finally:
                     unblock.set()
                 self.assertTrue(closed.wait(1))
@@ -515,9 +574,12 @@ class CloudTest(unittest.TestCase):
         class SchemeError(YdbError):
             pass
 
+        class SessionBusy(YdbError):
+            pass
+
         sdk = Mock()
         sdk.issues = SimpleNamespace(Error=YdbError, Timeout=TimeoutError, DeadlineExceed=TimeoutError,
-                                     Cancelled=TimeoutError)
+                                     Cancelled=TimeoutError, SessionBusy=SessionBusy)
         sdk._errors.check_retriable_error.return_value = SimpleNamespace(is_retriable=False)
         state = YdbState(None, sdk)
         for error in (Unauthorized, SchemeError):

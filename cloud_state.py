@@ -115,8 +115,8 @@ class YdbState:
         issues = self.sdk.issues
         if not isinstance(error, issues.Error):
             return False
-        # A timed attempt can be retried under the same holder while the phase budget permits.
-        if isinstance(error, (issues.Timeout, issues.DeadlineExceed, issues.Cancelled)):
+        # The SDK discards a busy session so the next attempt can use a fresh checkout.
+        if isinstance(error, (issues.Timeout, issues.DeadlineExceed, issues.Cancelled, issues.SessionBusy)):
             return True
         return self.sdk._errors.check_retriable_error(error, self.retries(), 0).is_retriable
 
@@ -302,9 +302,13 @@ def query_session_pool(sdk, driver):
                         raise sdk.issues.Timeout("Истекло время подключения сессии YDB")
                     for opened in completed:
                         error = opened.exception()
-                        if error is None:
+                        if error is not None:
+                            continue
+                        session = opened.result()
+                        if session.is_active:
                             winner = opened
-                            return winner.result()
+                            return session
+                        error = sdk.issues.BadSession("Сессия YDB закрылась при подключении")
                 raise error
             finally:
                 for opened in attempts:
