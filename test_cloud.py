@@ -1,6 +1,7 @@
 """Cloud invocation, durability boundaries and release packaging with synthetic data."""
 from base64 import b64encode
 from concurrent.futures import TimeoutError as AttachTimeout
+from concurrent.futures import wait
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
@@ -679,6 +680,68 @@ class CloudTest(unittest.TestCase):
             timer.cancel()
             release_extra.set()
             unblock_primary.set()
+
+    def test_timed_checkout_waits_when_both_slots_are_initially_occupied(self):
+        sessions = []
+        release = [Event(), Event()]
+        closed = [Event(), Event()]
+
+        class Session:
+            def __init__(self, driver, *, settings):
+                self.is_active = False
+
+            def create(self, *, settings):
+                self.index = len(sessions)
+                sessions.append(self)
+                if self.index < len(release):
+                    release[self.index].wait(2)
+                self.is_active = True
+                return self
+
+            def _close_session(self, *, invalidate=True):
+                self.is_active = False
+                if self.index < len(closed):
+                    closed[self.index].set()
+
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                              issues=SimpleNamespace(Timeout=TimeoutError, BadSession=RuntimeError))
+        pool = query_session_pool(sdk, None)
+        timer = Timer(0.045, release[0].set)
+        timer_started = False
+
+        def release_one_slot_after_wait_starts(futures, **kwargs):
+            nonlocal timer_started
+            if not timer_started:
+                self.assertEqual(len(futures), 2)
+                timer.start()
+                timer_started = True
+            return wait(futures, **kwargs)
+
+        try:
+            with self.assertRaises(TimeoutError):
+                pool._create_new_session(0.25)
+            self.assertEqual(len(sessions), 2)
+            with patch("cloud_state.wait", side_effect=release_one_slot_after_wait_starts):
+                ready = pool._create_new_session(0.2)
+            self.assertIs(ready, sessions[2])
+            self.assertTrue(ready.is_active)
+            self.assertTrue(closed[0].wait(1))
+            self.assertFalse(closed[1].is_set())
+        finally:
+            timer.cancel()
+            for gate in release:
+                gate.set()
+        self.assertTrue(closed[1].wait(1))
 
     def test_all_cloud_operations_bound_schema_checkout_checkpoints_and_release(self):
         with patch("cloud_state.time.monotonic", return_value=0), \

@@ -299,11 +299,17 @@ def query_session_pool(sdk, driver):
                 if result.exception() is None:
                     result.result()._close_session(invalidate=True)
 
-            first, _ = start_opening()
+            first, occupying_slots = start_opening()
+            while first is None and occupying_slots:
+                # Wait for capacity only. The previous checkout still owns its sessions.
+                completed, _ = wait(occupying_slots, timeout=max(0, deadline - time.monotonic()),
+                                    return_when=FIRST_COMPLETED)
+                if not completed:
+                    break
+                first, occupying_slots = start_opening()
             if first is None:
                 raise sdk.issues.Timeout("Нет доступной попытки подключения сессии YDB")
             attempts = {first}
-            occupying_slots = set()
             winner = None
             try:
                 # If setup stalls, try a spare session without cutting off a healthy first connection.
