@@ -17,6 +17,7 @@ from telegram_bot import TelegramBot, private_event, update_number
 from telegram_transport import TelegramAPI, TelegramAPIError
 
 TIMER = "yandex.cloud.events.serverless.triggers.TimerMessage"
+EFFECT_TIMEOUT = 38
 
 
 def classify(event):
@@ -37,12 +38,20 @@ def classify(event):
     raise ValueError("Неизвестный тип события")
 
 
-def run(event, operation, state, settings, api, provider, *, login, clock=time.time):
+def run(event, operation, state, settings, api, provider, *, login, clock=time.time, deadline=None):
     if operation == "ignore":
         return {"ok": True}
     initialize = operation == "initialize"
     importing = initialize and "snapshot" in event
-    deadline = time.monotonic() + 38
+    if deadline is None:
+        deadline = time.monotonic() + EFFECT_TIMEOUT
+
+    def check_deadline():
+        if time.monotonic() >= deadline:
+            raise StateUnavailable("Истекло время подготовки внешнего запроса")
+
+    if operation == "telegram":
+        check_deadline()
     with TemporaryDirectory(prefix="zvenfit-function-") as temporary:
         directory = Path(temporary)
         config = Config.parse({**settings, "data_dir": str(directory)}, directory)
@@ -80,8 +89,7 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
 
             def before_effect():
                 checkpoint()
-                if time.monotonic() >= deadline:
-                    raise StateUnavailable("Истекло время подготовки внешнего запроса")
+                check_deadline()
 
             billing = Billing(bills, config.ttl, clock=clock, provider=provider, staff=config.staff,
                               transaction_history=config.transaction_history, issuance_paused=config.issuance_paused,
@@ -99,6 +107,7 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
             bot = TelegramBot(Chat(billing), CheckpointedTelegram(api, before_effect), telegram, clock=clock)
             provider_answered = None
             if operation == "telegram":
+                check_deadline()
                 try:
                     bot.process_update(event)
                 except TelegramAPIError:
@@ -129,6 +138,7 @@ class CheckpointedTelegram:
 
 def handler(event, context):
     try:
+        started = time.monotonic()
         operation = classify(event)
         if operation == "ignore":
             return {"ok": True}
@@ -162,7 +172,8 @@ def handler(event, context):
         if operation == "telegram" and fallback_ipv4:
             # Route probes should not keep the YDB lease occupied.
             api.prepare_route()
-        result = run(event, operation, state, settings, api, provider, login=login)
+        deadline = started + EFFECT_TIMEOUT if operation == "telegram" else None
+        result = run(event, operation, state, settings, api, provider, login=login, deadline=deadline)
         if version is not None:
             result.update(issuance_mode=mode, release_ref=os.environ.get("ZVENFIT_RELEASE_REF"),
                           function_version=version)

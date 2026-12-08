@@ -44,46 +44,76 @@ class TelegramRoute:
         if choice and time.monotonic() < choice[0]:
             return
         for fallback in (False, True):
-            if self.probe(fallback):
-                self.choice = (time.monotonic() + ROUTE_CACHE_TTL, fallback)
+            address = self.probe(fallback)
+            if address is not None:
+                self.choice = (time.monotonic() + ROUTE_CACHE_TTL, address)
                 return
-        self.choice = None
+        self.invalidate(choice)
 
     def probe(self, fallback):
         with closing(HTTPSConnection(API_HOST, timeout=ROUTE_PROBE_TIMEOUT)) as connection:
             if fallback:
                 connection._create_connection = self.connect_fallback
             try:
+                connection.connect()
+                address = connection.sock.getpeername()[0]
                 connection.request("HEAD", "/")
-                with connection.getresponse():
-                    return True
+                with connection.getresponse() as response:
+                    return address if response.status < 500 else None
             except (OSError, HTTPException):
-                return False
+                return None
 
     def connect_fallback(self, address, timeout, source_address):
-        sock = socket.create_connection((self.fallback_ipv4, address[1]),
-                                        min(timeout, FALLBACK_CONNECT_TIMEOUT), source_address)
-        sock.settimeout(timeout)
-        return sock
+        return socket.create_connection((self.fallback_ipv4, address[1]), timeout, source_address)
 
-    def connect(self, address, timeout, source_address):
-        # Select the route before TLS or POST. HTTPSConnection still verifies API_HOST.
-        choice = self.choice
-        if choice and choice[1] and time.monotonic() < choice[0]:
-            try:
-                return self.connect_fallback(address, timeout, source_address)
-            except OSError:
-                self.choice = None
-                return socket.create_connection(address, timeout, source_address)
-        try:
-            return socket.create_connection(address, timeout, source_address)
-        except OSError:
+    def invalidate(self, choice):
+        if self.choice is choice:
             self.choice = None
-            return self.connect_fallback(address, timeout, source_address)
 
 
 # Keep the verified route while the Cloud Functions instance handles new updates.
 telegram_route = lru_cache(maxsize=1)(TelegramRoute)
+
+
+class TelegramHTTPSConnection(HTTPSConnection):
+    def __init__(self, host, *, route, **kwargs):
+        super().__init__(host, **kwargs)
+        self.route = route
+
+    def connect(self):
+        choice = self.route.choice
+        preferred = choice[1] if choice and time.monotonic() < choice[0] else None
+        if preferred is not None:
+            try:
+                return self.connect_to(preferred)
+            except OSError:
+                self.route.invalidate(choice)
+        try:
+            self.connect_to()
+        except OSError:
+            self.route.invalidate(choice)
+            if preferred == self.route.fallback_ipv4:
+                raise
+            self.connect_to(self.route.fallback_ipv4)
+
+    def connect_to(self, peer=None):
+        # This calls only TCP and TLS, before http.client writes any HTTP bytes.
+        # Keep the original host for SNI and certificate verification.
+        def open_socket(address, timeout, source_address):
+            if peer is None:
+                return socket.create_connection(address, timeout, source_address)
+            sock = socket.create_connection((peer, address[1]), min(timeout, FALLBACK_CONNECT_TIMEOUT), source_address)
+            sock.settimeout(timeout)
+            return sock
+
+        self._create_connection = open_socket
+        try:
+            super().connect()
+        except OSError:
+            sock, self.sock = self.sock, None
+            if sock is not None:
+                sock.close()
+            raise
 
 
 class TelegramHTTPSHandler(HTTPSHandler):
@@ -95,10 +125,9 @@ class TelegramHTTPSHandler(HTTPSHandler):
         return self.do_open(self.connection, request, context=self._context)
 
     def connection(self, host, **kwargs):
-        connection = HTTPSConnection(host, **kwargs)
-        if connection.host == API_HOST:
-            connection._create_connection = self.route.connect
-        return connection
+        if host == API_HOST:
+            return TelegramHTTPSConnection(host, route=self.route, **kwargs)
+        return HTTPSConnection(host, **kwargs)
 
 
 class TelegramAPI:
@@ -130,15 +159,17 @@ class TelegramAPI:
                 raw = reply.read(2**20)
         except HTTPError as error:
             code = error.code
+            if self._route and 500 <= code < 600:
+                self._route.invalidate(choice)
             try:
                 with error:
                     raw = error.read(16384)
             except (OSError, HTTPException):
                 raise TelegramAPIError(code) from None
         except (OSError, URLError, HTTPException):
-            if choice is not None and self._route.choice is choice:
+            if self._route:
                 # The next invocation can probe again. This POST may have reached Telegram.
-                self._route.choice = None
+                self._route.invalidate(choice)
             raise TelegramAPIError(None) from None
         try:
             payload = json.loads(raw)

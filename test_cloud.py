@@ -130,6 +130,38 @@ class CloudTest(unittest.TestCase):
         release.assert_called_once_with(holder)
         self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery", "editMessageText"])
 
+    def test_route_probe_time_counts_towards_report_deadline(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        self.api.history.clear()
+        elapsed = 0
+        env = {"ZVENFIT_CLOUD_CONFIG": json.dumps(self.settings), "ZVENFIT_ISSUANCE_MODE": "paused",
+               "ZVENFIT_TELEGRAM_BOT_TOKEN": "1234:fixture", "ZVENFIT_TELEGRAM_API_FALLBACK_IPV4": "192.0.2.1",
+               "ZVENFIT_LIFEPAY_LOGIN": self.login, "ZVENFIT_LIFEPAY_API_KEY": "fixture"}
+
+        def prepare_route():
+            nonlocal elapsed
+            elapsed += 18
+
+        original_call = self.api.call
+
+        def telegram_call(method, params):
+            nonlocal elapsed
+            if method == "answerCallbackQuery":
+                elapsed += 22
+            return original_call(method, params)
+
+        with patch.dict("os.environ", env, clear=True), patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
+                patch("cloud_function.TelegramAPI", return_value=self.api), \
+                patch.object(self.api, "prepare_route", create=True, side_effect=prepare_route), \
+                patch.object(self.api, "call", side_effect=telegram_call), \
+                patch("cloud_function.ydb_state", return_value=self.state), \
+                patch("cloud_function.LifePay", return_value=self.provider), self.assertLogs(level="ERROR"):
+            with self.assertRaisesRegex(RuntimeError, "Облачный вызов не завершён"):
+                handler(report, None)
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+
     def test_lease_retries_busy_once_and_other_failures_never(self):
         state = YdbState(None, Mock())
         for error, retry_busy, attempts in ((StateBusy, True, 2), (StateBusy, False, 1),
