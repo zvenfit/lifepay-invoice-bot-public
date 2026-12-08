@@ -11,14 +11,14 @@ from socket import timeout as SocketTimeout
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 from billing import AMOUNTS, DESCRIPTION
 from cloud_function import TIMER, classify, handler, run
-from cloud_state import StateUnavailable, restore_pair, snapshot_pair
+from cloud_state import StateBusy, StateUnavailable, YdbState, restore_pair, snapshot_pair
 from database import connection
 from ops import backup
 from scripts.cloud_package import MODULES, package, prepare_import, verify_version
@@ -37,7 +37,7 @@ class MemoryState:
         pass
 
     @contextmanager
-    def lease(self, *, initialize=False):
+    def lease(self, *, initialize=False, retry_busy=False):
         if self.holder is not None or (not initialize and not self.data):
             raise StateUnavailable("State unavailable")
         holder = self.holder = object()
@@ -111,6 +111,37 @@ class CloudTest(unittest.TestCase):
         replies = [params for action, params in self.api.history if action == "sendMessage"]
         self.assertEqual(len(replies), 1)
         self.assertIn("приостановлено", replies[0]["text"])
+
+    def test_report_retries_only_the_busy_state_acquisition(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        self.api.history.clear()
+        state = YdbState(None, Mock())
+        with patch.object(state, "acquire", side_effect=[StateBusy(), self.state.data]) as acquire, \
+                patch.object(state, "save"), patch.object(state, "release") as release, \
+                patch("cloud_state.time.sleep") as sleep:
+            run(report, "telegram", state, self.settings, self.api, self.provider,
+                login=self.login, clock=lambda: self.now)
+
+        holder = acquire.call_args.args[0]
+        self.assertEqual(acquire.call_args_list, [call(holder, initialize=False), call(holder, initialize=False)])
+        sleep.assert_called_once_with(1)
+        release.assert_called_once_with(holder)
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery", "editMessageText"])
+
+    def test_lease_retries_busy_once_and_other_failures_never(self):
+        state = YdbState(None, Mock())
+        for error, retry_busy, attempts in ((StateBusy, True, 2), (StateBusy, False, 1),
+                                           (StateUnavailable, True, 1)):
+            with self.subTest(error=error, retry_busy=retry_busy), \
+                    patch.object(state, "acquire", side_effect=error) as acquire, \
+                    patch.object(state, "release") as release, patch("cloud_state.time.sleep") as sleep:
+                with self.assertRaises(error), state.lease(retry_busy=retry_busy):
+                    self.fail("No lease should reach the handler")
+                self.assertEqual(acquire.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+                release.assert_not_called()
 
     def test_partial_existing_state_fails_health_and_timer_without_saving(self):
         self.invoke({"operation": "initialize"})

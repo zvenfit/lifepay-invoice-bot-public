@@ -53,7 +53,7 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
             raise ValueError("Инициализация требует паузы выдачи и отсутствия одноразового разрешения")
         if initialize:
             state.create_schema()
-        with state.lease(initialize=initialize) as (holder, data):
+        with state.lease(initialize=initialize, retry_busy=operation == "telegram") as (holder, data):
             needs_seed = initialize and not data
             if importing:
                 if data:
@@ -154,11 +154,15 @@ def handler(event, context):
         elif (mode != "open" or settings.get("issuance_paused") is not False
               or settings.get("approved_issue") is not None):
             raise ValueError("Рабочей выдаче нужно явное снятие паузы в конфигурации")
-        api = TelegramAPI(os.environ["ZVENFIT_TELEGRAM_BOT_TOKEN"],
-                          fallback_ipv4=os.environ.get("ZVENFIT_TELEGRAM_API_FALLBACK_IPV4"))
+        fallback_ipv4 = os.environ.get("ZVENFIT_TELEGRAM_API_FALLBACK_IPV4")
+        api = TelegramAPI(os.environ["ZVENFIT_TELEGRAM_BOT_TOKEN"], fallback_ipv4=fallback_ipv4)
         login = os.environ["ZVENFIT_LIFEPAY_LOGIN"].strip()
         provider = LifePay(login, os.environ["ZVENFIT_LIFEPAY_API_KEY"].strip())
-        result = run(event, operation, ydb_state(), settings, api, provider, login=login)
+        state = ydb_state()
+        if operation == "telegram" and fallback_ipv4:
+            # Route probes should not keep the YDB lease occupied.
+            api.prepare_route()
+        result = run(event, operation, state, settings, api, provider, login=login)
         if version is not None:
             result.update(issuance_mode=mode, release_ref=os.environ.get("ZVENFIT_RELEASE_REF"),
                           function_version=version)

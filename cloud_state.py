@@ -15,6 +15,7 @@ from ops import DATABASES
 # The hosted version times out after 60 seconds. Leave time for clock skew
 # and a terminated invocation before a lease can change hands.
 LEASE_SECONDS = 120
+BUSY_RETRY_DELAY = 1
 MAX_ARCHIVE = 2 * 1024 * 1024
 MAX_SQLITE = 32 * 1024 * 1024
 
@@ -54,6 +55,10 @@ class StateUnavailable(RuntimeError):
     pass
 
 
+class StateBusy(StateUnavailable):
+    pass
+
+
 class YdbState:
     def __init__(self, pool, sdk, clock=time.time):
         self.pool, self.sdk, self.clock = pool, sdk, clock
@@ -88,7 +93,7 @@ class YdbState:
                 tx.rollback(settings=self.settings)
                 return row.snapshot  # The response to a committed acquisition was lost.
             if row is not None and row.leased_until > now:
-                raise StateUnavailable("Состояние занято другой функцией")
+                raise StateBusy("Состояние занято другой функцией")
             if not initialize and (row is None or not row.snapshot):
                 raise StateUnavailable("Рабочее состояние YDB не инициализировано")
             parameters = {"$holder": holder, "$until": now + LEASE_SECONDS}
@@ -112,9 +117,16 @@ class YdbState:
         self.change(release_row)
 
     @contextmanager
-    def lease(self, *, initialize=False):
+    def lease(self, *, initialize=False, retry_busy=False):
         holder = uuid4().hex
-        snapshot = self.acquire(holder, initialize=initialize)
+        try:
+            snapshot = self.acquire(holder, initialize=initialize)
+        except StateBusy:
+            if not retry_busy:
+                raise
+            # No Telegram event or external effect has been processed yet.
+            time.sleep(BUSY_RETRY_DELAY)
+            snapshot = self.acquire(holder, initialize=initialize)
         try:
             yield holder, snapshot
         finally:
