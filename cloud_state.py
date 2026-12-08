@@ -1,5 +1,5 @@
 """Durable, fenced checkpoints for the two SQLite databases in Cloud Functions."""
-from concurrent.futures import Future, TimeoutError as FutureTimeout
+from concurrent.futures import FIRST_COMPLETED, Future, TimeoutError as FutureTimeout, wait
 from contextlib import closing, contextmanager
 from functools import lru_cache
 from io import BytesIO
@@ -72,16 +72,14 @@ def state_time_remaining(deadline):
     return remaining
 
 
-def retry_state_change(operation, deadline):
+def retry_state_change(operation, deadline, *, retryable):
     delay = 0.25
     while True:
         state_time_remaining(deadline)
         try:
             return operation(deadline)
-        except StateUnavailable:
-            raise
-        except Exception:
-            if time.monotonic() + delay >= deadline:
+        except Exception as error:
+            if not retryable(error) or time.monotonic() + delay >= deadline:
                 raise
             time.sleep(delay)
             delay = min(delay * 2, 1)
@@ -92,11 +90,35 @@ class YdbState:
         self.pool, self.sdk, self.clock = pool, sdk, clock
         self.settings = sdk.BaseRequestSettings().with_timeout(5).with_operation_timeout(4)
 
-    def create_schema(self):
-        self.pool.execute_with_retries(SCHEMA, settings=self.settings, retry_settings=self.retries())
+    def create_schema(self, *, deadline=None):
+        def create(limit):
+            def execute(session):
+                with session.execute(SCHEMA, settings=self.request_settings(limit)) as result:
+                    list(result)
+            self.pool.retry_operation_sync(execute, retry_settings=self.retries(deadline=limit))
 
-    def retries(self):
-        return self.sdk.RetrySettings(max_retries=2, idempotent=True)
+        if deadline is None:
+            create(None)
+        else:
+            retry_state_change(create, deadline, retryable=self.retryable)
+
+    def retries(self, *, deadline=None):
+        if deadline is None:
+            return self.sdk.RetrySettings(max_retries=2, idempotent=True)
+        return self.sdk.RetrySettings(max_retries=0, max_session_acquire_timeout=state_time_remaining(deadline))
+
+    def retryable(self, error):
+        if isinstance(error, StateUnavailable):
+            return False
+        if isinstance(error, (ConnectionError, TimeoutError)):
+            return True
+        issues = self.sdk.issues
+        if not isinstance(error, issues.Error):
+            return False
+        # A timed attempt can be retried under the same holder while the phase budget permits.
+        if isinstance(error, (issues.Timeout, issues.DeadlineExceed, issues.Cancelled)):
+            return True
+        return self.sdk._errors.check_retriable_error(error, self.retries(), 0).is_retriable
 
     def request_settings(self, deadline):
         if deadline is None:
@@ -117,18 +139,13 @@ class YdbState:
                     tx.rollback(settings=settings)
                     raise
 
-        if deadline is None:
-            retries = self.retries()
-        else:
-            # Session setup and the transaction share the caller's deadline.
-            retries = self.sdk.RetrySettings(max_retries=0, max_session_acquire_timeout=state_time_remaining(deadline))
-        return self.pool.retry_operation_sync(operation, retry_settings=retries)
+        return self.pool.retry_operation_sync(operation, retry_settings=self.retries(deadline=deadline))
 
     def commit(self, tx, query, parameters=None, *, deadline=None):
         with tx.execute(query, parameters, commit_tx=True, settings=self.request_settings(deadline)) as result:
             list(result)
 
-    def acquire(self, holder, *, initialize=False, deadline=None):
+    def acquire(self, holder, *, initialize=False, deadline=None, note_possible_commit=None):
         def acquire_row(tx, row):
             now = int(self.clock())
             if row is not None and row.holder == holder and row.leased_until > now:
@@ -139,7 +156,14 @@ class YdbState:
             if not initialize and (row is None or not row.snapshot):
                 raise StateUnavailable("Рабочее состояние YDB не инициализировано")
             parameters = {"$holder": holder, "$until": now + LEASE_SECONDS}
-            self.commit(tx, SET_LEASE if row is None else CHANGE_LEASE, parameters, deadline=deadline)
+            try:
+                self.commit(tx, SET_LEASE if row is None else CHANGE_LEASE, parameters, deadline=deadline)
+            except Exception as error:
+                if note_possible_commit is not None and self.retryable(error):
+                    note_possible_commit()
+                raise
+            if note_possible_commit is not None:
+                note_possible_commit()
             return row.snapshot if row is not None else b""
         return self.change(acquire_row, READ, deadline=deadline)
 
@@ -161,18 +185,26 @@ class YdbState:
     @contextmanager
     def lease(self, *, initialize=False, retry_busy=False, acquire_deadline=None, release_deadline=None):
         holder = uuid4().hex
+        may_hold_lease = False
+
+        def note_possible_commit():
+            nonlocal may_hold_lease
+            may_hold_lease = True
 
         def acquire_snapshot():
             if acquire_deadline is None:
                 return self.acquire(holder, initialize=initialize)
-            return retry_state_change(lambda deadline: self.acquire(holder, initialize=initialize, deadline=deadline),
-                                      acquire_deadline)
+            return retry_state_change(
+                lambda deadline: self.acquire(holder, initialize=initialize, deadline=deadline,
+                                              note_possible_commit=note_possible_commit),
+                acquire_deadline, retryable=self.retryable)
 
         def release_holder():
             if release_deadline is None:
                 self.release(holder)
             else:
-                retry_state_change(lambda deadline: self.release(holder, deadline=deadline), release_deadline)
+                retry_state_change(lambda deadline: self.release(holder, deadline=deadline),
+                                   release_deadline, retryable=self.retryable)
 
         try:
             try:
@@ -183,11 +215,8 @@ class YdbState:
                 # No Telegram event or external effect has been processed yet.
                 time.sleep(BUSY_RETRY_DELAY)
                 snapshot = acquire_snapshot()
-        except StateBusy:
-            raise
         except Exception:
-            if acquire_deadline is not None:
-                # A failed acquisition may have committed; release only if it still owns the row.
+            if may_hold_lease:
                 release_holder()
             raise
         try:
@@ -220,45 +249,67 @@ def query_session_pool(sdk, driver):
             deadline = time.monotonic() + timeout
             if timeout <= 0:
                 raise sdk.issues.Timeout("Истекло время создания сессии YDB")
-            if not self.opening_slots.acquire(blocking=False):
-                raise sdk.issues.Timeout("Сессии YDB ещё подключаются")
-            opened = Future()
 
-            def open_session():
+            def start_opening():
+                if time.monotonic() >= deadline or not self.opening_slots.acquire(blocking=False):
+                    return None
+                opened = Future()
+
+                def open_session():
+                    try:
+                        session = DeadlineSession(self._driver, settings=self._query_client_settings)
+                        session.attach_deadline = deadline
+                        self._metrics.attach(session)
+                        with self._metrics.measure_create():
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise sdk.issues.Timeout("Истекло время создания сессии YDB")
+                            session.create(settings=sdk.BaseRequestSettings().with_timeout(remaining))
+                        opened.set_result(session)
+                    except Exception as error:
+                        opened.set_exception(error)
+                    finally:
+                        self.opening_slots.release()
+
                 try:
-                    session = DeadlineSession(self._driver, settings=self._query_client_settings)
-                    session.attach_deadline = deadline
-                    self._metrics.attach(session)
-                    with self._metrics.measure_create():
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise sdk.issues.Timeout("Истекло время создания сессии YDB")
-                        session.create(settings=sdk.BaseRequestSettings().with_timeout(remaining))
-                    opened.set_result(session)
-                except Exception as error:
-                    opened.set_exception(error)
-                finally:
+                    Thread(target=open_session, daemon=True).start()
+                except RuntimeError:
                     self.opening_slots.release()
+                    return None
+                return opened
 
             def close_late_session(result):
                 if result.exception() is None:
                     result.result()._close_session(invalidate=True)
 
-            # Session setup can also wait for credentials before the SDK starts an RPC.
+            first = start_opening()
+            if first is None:
+                raise sdk.issues.Timeout("Нет доступной попытки подключения сессии YDB")
+            attempts = {first}
+            winner = None
             try:
-                Thread(target=open_session, daemon=True).start()
-            except RuntimeError as error:
-                self.opening_slots.release()
-                raise sdk.issues.Timeout("Не удалось начать подключение сессии YDB") from error
-            try:
-                ready = opened.result(timeout=max(0, deadline - time.monotonic()))
-            except FutureTimeout as error:
-                opened.add_done_callback(close_late_session)
-                raise sdk.issues.Timeout("Истекло время подключения сессии YDB") from error
-            if time.monotonic() >= deadline:
-                ready._close_session(invalidate=True)
-                raise sdk.issues.Timeout("Истекло время подключения сессии YDB")
-            return ready
+                # If setup stalls, try a spare session without cutting off a healthy first connection.
+                completed, _ = wait(attempts, timeout=max(0, deadline - time.monotonic()) / 2)
+                if not completed:
+                    spare = start_opening()
+                    if spare is not None:
+                        attempts.add(spare)
+                pending = attempts
+                while pending:
+                    completed, pending = wait(pending, timeout=max(0, deadline - time.monotonic()),
+                                              return_when=FIRST_COMPLETED)
+                    if not completed or time.monotonic() >= deadline:
+                        raise sdk.issues.Timeout("Истекло время подключения сессии YDB")
+                    for opened in completed:
+                        error = opened.exception()
+                        if error is None:
+                            winner = opened
+                            return winner.result()
+                raise error
+            finally:
+                for opened in attempts:
+                    if opened is not winner:
+                        opened.add_done_callback(close_late_session)
 
     return DeadlineSessionPool(driver, size=2)
 

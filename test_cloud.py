@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
@@ -36,8 +36,11 @@ class MemoryState:
         self.holder = None
         self.fail_save = False
 
-    def create_schema(self):
+    def create_schema(self, *, deadline=None):
         pass
+
+    def retryable(self, error):
+        return isinstance(error, (ConnectionError, TimeoutError))
 
     @contextmanager
     def lease(self, *, initialize=False, retry_busy=False, acquire_deadline=None, release_deadline=None):
@@ -128,7 +131,8 @@ class CloudTest(unittest.TestCase):
                 login=self.login, clock=lambda: self.now, deadline=38)
 
         holder = acquire.call_args.args[0]
-        self.assertEqual(acquire.call_args_list, [call(holder, initialize=False, deadline=38)] * 2)
+        self.assertEqual(acquire.call_args_list, [call(holder, initialize=False, deadline=38,
+                                                      note_possible_commit=ANY)] * 2)
         sleep.assert_called_once_with(1)
         release.assert_called_once_with(holder, deadline=59)
         self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery", "editMessageText"])
@@ -432,12 +436,111 @@ class CloudTest(unittest.TestCase):
                     self.assertEqual(timeouts, phases)
                     self.assertEqual(elapsed, 6)
 
+    def test_timed_checkout_selects_a_ready_session_if_either_opening_stalls(self):
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        for winner in (0, 1):
+            with self.subTest(winner=winner):
+                opened = []
+                both_started = Event()
+                unblock = Event()
+                closed = Event()
+
+                class Session:
+                    def __init__(self, driver, *, settings):
+                        pass
+
+                    def create(self, *, settings):
+                        index = len(opened)
+                        opened.append(self)
+                        if index == 1:
+                            both_started.set()
+                        gate = both_started if index == winner else unblock
+                        gate.wait(2)
+                        return self
+
+                    def _close_session(self, *, invalidate):
+                        if invalidate:
+                            closed.set()
+
+                sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                                      issues=SimpleNamespace(Timeout=TimeoutError))
+                try:
+                    ready = query_session_pool(sdk, None)._create_new_session(0.5)
+                    self.assertTrue(both_started.is_set())
+                    self.assertIs(ready, opened[winner])
+                    self.assertFalse(closed.is_set())
+                finally:
+                    unblock.set()
+                self.assertTrue(closed.wait(1))
+
+    def test_all_cloud_operations_bound_schema_checkout_checkpoints_and_release(self):
+        with patch("cloud_state.time.monotonic", return_value=0), \
+                patch.object(self.state, "create_schema", wraps=self.state.create_schema) as schema, \
+                patch.object(self.state, "lease", wraps=self.state.lease) as lease, \
+                patch.object(self.state, "save", wraps=self.state.save) as save:
+            self.invoke({"operation": "initialize"})
+            self.invoke({"operation": "health"})
+            self.invoke({"messages": [{"event_metadata": {"event_type": TIMER}}]})
+        schema.assert_called_once_with(deadline=55)
+        self.assertEqual(lease.call_args_list, [
+            call(initialize=True, retry_busy=False, acquire_deadline=55, release_deadline=59),
+            call(initialize=False, retry_busy=False, acquire_deadline=55, release_deadline=59),
+            call(initialize=False, retry_busy=False, acquire_deadline=38, release_deadline=59),
+        ])
+        self.assertEqual([attempt.kwargs["deadline"] for attempt in save.call_args_list], [55, 55])
+
     def test_timed_state_change_gives_session_checkout_the_operation_budget(self):
         sdk = Mock()
         state = YdbState(Mock(), sdk)
         with patch("cloud_state.time.monotonic", return_value=10):
             state.change(Mock(), deadline=27)
         sdk.RetrySettings.assert_called_once_with(max_retries=0, max_session_acquire_timeout=17)
+
+    def test_definitive_acquisition_rejection_skips_retry_and_release(self):
+        class YdbError(Exception):
+            pass
+
+        class Unauthorized(YdbError):
+            pass
+
+        class SchemeError(YdbError):
+            pass
+
+        sdk = Mock()
+        sdk.issues = SimpleNamespace(Error=YdbError, Timeout=TimeoutError, DeadlineExceed=TimeoutError,
+                                     Cancelled=TimeoutError)
+        sdk._errors.check_retriable_error.return_value = SimpleNamespace(is_retriable=False)
+        state = YdbState(None, sdk)
+        for error in (Unauthorized, SchemeError):
+            with self.subTest(error=error), patch("cloud_state.time.monotonic", return_value=0), \
+                    patch("cloud_state.time.sleep") as sleep, patch.object(state, "release") as release, \
+                    patch.object(state, "acquire", side_effect=error) as acquire, self.assertRaises(error):
+                with state.lease(acquire_deadline=38, release_deadline=59):
+                    self.fail("A definitive acquisition failure must not create a lease")
+            acquire.assert_called_once()
+            release.assert_not_called()
+            sleep.assert_not_called()
+
+    def test_uncertain_acquisition_releases_the_same_holder(self):
+        state = YdbState(None, Mock())
+        row = SimpleNamespace(leased_until=0, holder="", snapshot=b"fixture")
+        with patch("cloud_state.time.monotonic", return_value=0), \
+                patch.object(state, "change", side_effect=lambda callback, *args, **kwargs: callback(None, row)), \
+                patch.object(state, "commit", side_effect=TimeoutError) as commit, \
+                patch.object(state, "release") as release, self.assertRaises(TimeoutError):
+            with state.lease(acquire_deadline=0.2, release_deadline=59):
+                self.fail("The lease must be confirmed before it can be used")
+        holder = commit.call_args.args[2]["$holder"]
+        release.assert_called_once_with(holder, deadline=59)
 
     def test_lease_retries_busy_once_and_other_failures_never(self):
         state = YdbState(None, Mock())
@@ -588,21 +691,21 @@ class CloudTest(unittest.TestCase):
 
     def test_one_time_health_rechecks_expiry_after_checkpoint(self):
         self.invoke({"operation": "initialize"})
-        deadline = self.now + 1
+        expires_at = self.now + 1
         self.settings["approved_issue"] = {
             "reference": "fixture-boundary", "issuer_id": TRAINER, "amount_rubles": 875,
-            "expires_at": datetime.fromtimestamp(deadline, timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
         }
         save = self.state.save
 
-        def save_at_deadline(holder, data):
+        def save_at_deadline(holder, data, *, deadline=None):
             save(holder, data)
-            self.now = deadline
+            self.now = expires_at
 
         with patch.object(self.state, "save", side_effect=save_at_deadline), \
                 self.assertRaisesRegex(ValueError, "Срок согласованной выдачи истёк"):
             self.invoke({"operation": "health"})
-        self.assertEqual(self.now, deadline)
+        self.assertEqual(self.now, expires_at)
         self.assertEqual(self.stored_attempts(), [])
         self.assertEqual(self.provider.creations, [])
         self.assertEqual(self.api.history, [])

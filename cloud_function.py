@@ -9,7 +9,8 @@ import time
 
 from billing import Billing
 from chat import Chat
-from cloud_state import MAX_ARCHIVE, StateUnavailable, restore_pair, retry_state_change, snapshot_pair, ydb_state
+from cloud_state import (MAX_ARCHIVE, StateUnavailable, restore_pair, retry_state_change, snapshot_pair,
+                         state_time_remaining, ydb_state)
 from lifepay import LifePay
 from ops import DATABASES, invalidate_telegram_actions, verify_databases
 from pilot import Config, bind_accounts, bind_transport, verify_existing_pair
@@ -20,8 +21,8 @@ TIMER = "yandex.cloud.events.serverless.triggers.TimerMessage"
 EFFECT_TIMEOUT = 38
 # Leave the final 10 seconds of the 60-second invocation for the checkpoint and lease release.
 TELEGRAM_IO_TIMEOUT = 50
-TELEGRAM_CHECKPOINT_TIMEOUT = 55
-TELEGRAM_RELEASE_TIMEOUT = 59
+CHECKPOINT_TIMEOUT = 55
+RELEASE_TIMEOUT = 59
 
 
 def classify(event):
@@ -64,12 +65,12 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
             raise ValueError("Срок согласованной выдачи истёк")
         if initialize and (not config.issuance_paused or config.approved_issue is not None):
             raise ValueError("Инициализация требует паузы выдачи и отсутствия одноразового разрешения")
-        if initialize:
-            state.create_schema()
         telegram_operation = operation == "telegram"
-        acquire_deadline = deadline if telegram_operation else None
-        checkpoint_deadline = deadline + TELEGRAM_CHECKPOINT_TIMEOUT - EFFECT_TIMEOUT if telegram_operation else None
-        release_deadline = deadline + TELEGRAM_RELEASE_TIMEOUT - EFFECT_TIMEOUT if telegram_operation else None
+        checkpoint_deadline = deadline + CHECKPOINT_TIMEOUT - EFFECT_TIMEOUT
+        release_deadline = deadline + RELEASE_TIMEOUT - EFFECT_TIMEOUT
+        acquire_deadline = deadline if operation in ("telegram", "timer") else checkpoint_deadline
+        if initialize:
+            state.create_schema(deadline=acquire_deadline)
         with state.lease(initialize=initialize, retry_busy=telegram_operation,
                          acquire_deadline=acquire_deadline, release_deadline=release_deadline) as (holder, data):
             needs_seed = initialize and not data
@@ -93,15 +94,14 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
             elif not initialize:
                 raise StateUnavailable("Рабочее состояние YDB не инициализировано")
 
-            def checkpoint(*, save_deadline=None):
+            def checkpoint(*, save_deadline=checkpoint_deadline):
+                state_time_remaining(save_deadline)
                 snapshot = snapshot_pair(directory)
-                if save_deadline is None:
-                    state.save(holder, snapshot)
-                else:
-                    retry_state_change(lambda limit: state.save(holder, snapshot, deadline=limit), save_deadline)
+                retry_state_change(lambda limit: state.save(holder, snapshot, deadline=limit),
+                                   save_deadline, retryable=state.retryable)
 
             def before_effect():
-                checkpoint(save_deadline=acquire_deadline)
+                checkpoint(save_deadline=deadline)
                 check_deadline()
 
             def before_telegram_effect():
@@ -130,9 +130,9 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                     bot.process_update(event)
                 except TelegramAPIError:
                     # Preserve the bot's decision about retrying this reply before releasing the lease.
-                    checkpoint(save_deadline=checkpoint_deadline)
+                    checkpoint()
                     raise
-                checkpoint(save_deadline=checkpoint_deadline)
+                checkpoint()
             elif operation == "timer":
                 provider_answered = billing.sync(stop_requested=lambda: time.monotonic() >= deadline)
             if needs_seed or operation == "timer" or (checking_approval and billing.approval_added):
@@ -197,7 +197,7 @@ def handler(event, context):
         if operation == "telegram" and fallback_ipv4:
             # Route probes should not keep the YDB lease occupied.
             api.prepare_route()
-        deadline = started + EFFECT_TIMEOUT if operation == "telegram" else None
+        deadline = started + EFFECT_TIMEOUT
         result = run(event, operation, state, settings, api, provider, login=login, deadline=deadline)
         if version is not None:
             result.update(issuance_mode=mode, release_ref=os.environ.get("ZVENFIT_RELEASE_REF"),
