@@ -1,6 +1,8 @@
 """Cloud invocation, durability boundaries and release packaging with synthetic data."""
 from base64 import b64encode
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from concurrent.futures import TimeoutError as AttachTimeout
+from concurrent.futures import wait
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
 from hashlib import sha256
@@ -9,21 +11,23 @@ import json
 from pathlib import Path
 from socket import timeout as SocketTimeout
 from tempfile import TemporaryDirectory
+from threading import Event, Lock, Timer
 from types import SimpleNamespace
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 from billing import AMOUNTS, DESCRIPTION
 from cloud_function import TIMER, classify, handler, run
-from cloud_state import StateUnavailable, restore_pair, snapshot_pair
+from cloud_state import StateBusy, StateUnavailable, YdbState, query_session_pool, restore_pair, snapshot_pair
 from database import connection
 from ops import backup
 from scripts.cloud_package import MODULES, package, prepare_import, verify_version
 from scripts.deploy_cloud import (CREATE_VERSION_METADATA, DeploymentError, FUNCTIONS, exchange, publish, request,
                                   select_candidate, version_creation_key)
+from telegram_transport import TelegramAPIError, TelegramNotSent
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
 
 
@@ -33,11 +37,14 @@ class MemoryState:
         self.holder = None
         self.fail_save = False
 
-    def create_schema(self):
+    def create_schema(self, *, deadline=None):
         pass
 
+    def retryable(self, error):
+        return isinstance(error, (ConnectionError, TimeoutError))
+
     @contextmanager
-    def lease(self, *, initialize=False):
+    def lease(self, *, initialize=False, retry_busy=False, acquire_deadline=None, release_deadline=None):
         if self.holder is not None or (not initialize and not self.data):
             raise StateUnavailable("State unavailable")
         holder = self.holder = object()
@@ -46,7 +53,7 @@ class MemoryState:
         finally:
             self.holder = None
 
-    def save(self, holder, data):
+    def save(self, holder, data, *, deadline=None):
         if self.fail_save or holder is not self.holder:
             raise StateUnavailable("Checkpoint unavailable")
         self.data = data
@@ -111,6 +118,706 @@ class CloudTest(unittest.TestCase):
         replies = [params for action, params in self.api.history if action == "sendMessage"]
         self.assertEqual(len(replies), 1)
         self.assertIn("приостановлено", replies[0]["text"])
+
+    def test_report_retries_only_the_busy_state_acquisition(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        self.api.history.clear()
+        state = YdbState(None, Mock())
+        with patch.object(state, "acquire", side_effect=[StateBusy(), self.state.data]) as acquire, \
+                patch.object(state, "save"), patch.object(state, "release") as release, \
+                patch("cloud_state.time.sleep") as sleep, patch("cloud_state.time.monotonic", return_value=0):
+            run(report, "telegram", state, self.settings, self.api, self.provider,
+                login=self.login, clock=lambda: self.now, deadline=38)
+
+        holder = acquire.call_args.args[0]
+        self.assertEqual(acquire.call_args_list, [call(holder, initialize=False, deadline=38,
+                                                      note_possible_commit=ANY)] * 2)
+        sleep.assert_called_once_with(1)
+        release.assert_called_once_with(holder, deadline=59)
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery", "editMessageText"])
+
+    def test_route_probe_time_counts_towards_report_deadline(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        self.api.history.clear()
+        elapsed = 0
+        env = {"ZVENFIT_CLOUD_CONFIG": json.dumps(self.settings), "ZVENFIT_ISSUANCE_MODE": "paused",
+               "ZVENFIT_TELEGRAM_BOT_TOKEN": "1234:fixture", "ZVENFIT_TELEGRAM_API_FALLBACK_IPV4": "192.0.2.1",
+               "ZVENFIT_LIFEPAY_LOGIN": self.login, "ZVENFIT_LIFEPAY_API_KEY": "fixture"}
+
+        def prepare_route():
+            nonlocal elapsed
+            elapsed += 18
+
+        original_call = self.api.call
+
+        def telegram_call(method, params):
+            nonlocal elapsed
+            if method == "answerCallbackQuery":
+                elapsed += 22
+            return original_call(method, params)
+
+        with patch.dict("os.environ", env, clear=True), patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
+                patch("cloud_function.TelegramAPI", return_value=self.api), \
+                patch.object(self.api, "prepare_route", create=True, side_effect=prepare_route), \
+                patch.object(self.api, "call", side_effect=telegram_call), \
+                patch("cloud_function.ydb_state", return_value=self.state), \
+                patch("cloud_function.LifePay", return_value=self.provider), self.assertLogs(level="ERROR"):
+            with self.assertRaisesRegex(RuntimeError, "Облачный вызов не завершён"):
+                handler(report, None)
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+
+    def test_start_keeps_the_reply_when_the_checkpoint_crosses_the_deadline(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        elapsed = 36
+        save = self.state.save
+
+        def slow_checkpoint(holder, data, *, deadline=None):
+            nonlocal elapsed
+            save(holder, data)
+            elapsed = 39
+
+        with patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
+                patch.object(self.state, "save", side_effect=slow_checkpoint), self.assertRaises(TelegramNotSent):
+            run(update, "telegram", self.state, self.settings, self.api, self.provider,
+                login=self.login, clock=lambda: self.now, deadline=38)
+
+        self.assertEqual(self.api.history, [])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+
+    def test_start_keeps_the_reply_when_the_claim_checkpoint_response_is_lost(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        save = self.state.save
+        saved = []
+
+        def lose_first_response(holder, data, *, deadline=None):
+            save(holder, data)
+            saved.append(data)
+            if len(saved) == 1:
+                raise StateUnavailable("Synthetic lost checkpoint response")
+
+        with patch.object(self.state, "save", side_effect=lose_first_response), self.assertRaises(TelegramNotSent):
+            self.invoke(update)
+
+        self.assertEqual(len(saved), 2)
+        self.assertEqual(self.api.history, [])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+
+    def test_start_retries_the_recovery_checkpoint_after_a_short_outage(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        elapsed = 36
+        save = self.state.save
+        attempts = []
+        deadlines = []
+
+        def short_outage(holder, data, *, deadline=None):
+            nonlocal elapsed
+            attempts.append((holder, data))
+            deadlines.append(deadline)
+            if len(attempts) > 1 and elapsed < 39.6:
+                raise ConnectionError("Synthetic failed recovery checkpoint")
+            save(holder, data)
+            if len(attempts) == 1:
+                elapsed = 39
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
+                patch("cloud_state.time.sleep", side_effect=wait) as sleep, \
+                patch.object(self.state, "save", side_effect=short_outage), self.assertRaises(TelegramNotSent):
+            run(update, "telegram", self.state, self.settings, self.api, self.provider,
+                login=self.login, clock=lambda: self.now, deadline=38)
+
+        self.assertEqual(attempts[1:], [attempts[1]] * 3)
+        self.assertEqual(sleep.call_args_list, [call(0.25), call(0.5)])
+        self.assertEqual(deadlines, [38, 55, 55, 55])
+        self.assertEqual(self.api.history, [])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+
+    def test_slow_reply_recovery_can_use_the_time_left_after_a_fast_failure(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        elapsed = 10
+        save = self.state.save
+        deadlines = []
+
+        def unsent_at_deadline(method, params):
+            nonlocal elapsed
+            elapsed = 50
+            raise TelegramNotSent()
+
+        def recover(holder, data, *, deadline=None):
+            nonlocal elapsed
+            deadlines.append(deadline)
+            if len(deadlines) == 2:
+                raise ConnectionError("Synthetic stale session")
+            if len(deadlines) > 2:
+                if elapsed + 3 > deadline:
+                    elapsed = deadline
+                    raise TimeoutError("Synthetic checkpoint needs three seconds")
+                elapsed += 3
+            save(holder, data)
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with patch("cloud_state.time.monotonic", side_effect=lambda: elapsed), \
+                patch("cloud_state.time.sleep", side_effect=wait), patch.object(self.api, "call", side_effect=unsent_at_deadline), \
+                patch.object(self.state, "save", side_effect=recover), self.assertRaises(TelegramNotSent):
+            run(update, "telegram", self.state, self.settings, self.api, self.provider,
+                login=self.login, clock=lambda: self.now, deadline=38)
+
+        self.assertEqual(deadlines, [38, 55, 55])
+        self.assertEqual(elapsed, 53.25)
+        self.assertEqual(self.api.history, [])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+
+    def test_slow_final_telegram_checkpoint_leaves_time_to_release(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        elapsed = 10
+        state = YdbState(None, Mock())
+        send = self.api.call
+
+        def send_at_end_of_budget(method, params):
+            nonlocal elapsed
+            result = send(method, params)
+            elapsed = 49.5
+            return result
+
+        def slow_final_save(holder, data, *, deadline=None):
+            nonlocal elapsed
+            if elapsed >= 49.5:
+                if deadline is not None and elapsed + 9.7 > deadline:
+                    elapsed = deadline
+                    raise TimeoutError("Synthetic final checkpoint reached the deadline")
+                elapsed += 9.7
+
+        def release_promptly(holder, *, deadline=None):
+            nonlocal elapsed
+            elapsed += 0.4
+            self.assertLess(elapsed, deadline)
+
+        with patch("cloud_state.time.monotonic", side_effect=lambda: elapsed), \
+                patch.object(state, "acquire", return_value=self.state.data) as acquire, \
+                patch.object(self.api, "call", side_effect=send_at_end_of_budget), \
+                patch.object(state, "save", side_effect=slow_final_save), \
+                patch.object(state, "release", side_effect=release_promptly) as release, self.assertRaises(TimeoutError):
+            run(update, "telegram", state, self.settings, self.api, self.provider,
+                login=self.login, clock=lambda: self.now, deadline=38)
+
+        release.assert_called_once_with(acquire.call_args.args[0], deadline=59)
+        self.assertEqual(elapsed, 55.4)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+
+    def test_telegram_rate_limit_uses_the_recovery_checkpoint(self):
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        self.api.failure = TelegramAPIError(429, retry_after=1)
+        save = self.state.save
+        attempts = []
+
+        def fail_first_recovery(holder, data, *, deadline=None):
+            attempts.append((holder, data))
+            if len(attempts) == 2:
+                raise ConnectionError("Synthetic failed recovery checkpoint")
+            save(holder, data)
+
+        with patch("cloud_state.time.sleep") as sleep, \
+                patch.object(self.state, "save", side_effect=fail_first_recovery), self.assertRaises(TelegramAPIError) as failed:
+            self.invoke(update)
+
+        self.assertEqual(failed.exception.code, 429)
+        self.assertEqual(attempts[1:], [attempts[1]] * 2)
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"] * 2)
+
+    def test_reply_recovery_retries_a_busy_ydb_session(self):
+        class YdbError(Exception):
+            pass
+
+        class SessionBusy(YdbError):
+            pass
+
+        sdk = Mock()
+        sdk.issues = SimpleNamespace(Error=YdbError, Timeout=TimeoutError, DeadlineExceed=TimeoutError,
+                                     Cancelled=TimeoutError, SessionBusy=SessionBusy)
+        sdk._errors.check_retriable_error.return_value = SimpleNamespace(is_retriable=False)
+        classifier = YdbState(None, sdk)
+        self.invoke({"operation": "initialize"})
+        update = self.telegram(OWNER)
+        self.api.failure = TelegramNotSent()
+        save = self.state.save
+        attempts = []
+
+        def busy_once_during_recovery(holder, snapshot, *, deadline=None):
+            attempts.append((holder, snapshot))
+            if len(attempts) == 2:
+                raise SessionBusy()
+            save(holder, snapshot)
+
+        with patch.object(self.state, "retryable", side_effect=classifier.retryable), \
+                patch.object(self.state, "save", side_effect=busy_once_during_recovery), \
+                patch("cloud_state.time.sleep") as sleep, self.assertRaises(TelegramNotSent):
+            self.invoke(update)
+
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual(attempts[1:], [attempts[1]] * 2)
+        self.assertFalse(classifier.retryable(StateBusy()))
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"])
+        self.invoke(update)
+        self.invoke(update)
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage"] * 2)
+
+    def test_session_attach_uses_the_time_left_after_creation(self):
+        elapsed = 10
+        timeouts = []
+        closed = Event()
+
+        class Session:
+            def __init__(self, driver, *, settings):
+                self.is_active = False
+
+            def create(self, *, settings):
+                nonlocal elapsed
+                timeouts.append(settings.timeout)
+                elapsed += 0.75
+                return self._attach()
+
+            def _attach(self, first_resp_timeout=600):
+                timeouts.append(first_resp_timeout)
+                raise AttachTimeout
+
+            def _close_session(self, *, invalidate):
+                if invalidate:
+                    self.is_active = False
+                    closed.set()
+
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+            def _create_new_session(self, timeout):
+                return Session(self._driver, settings=self._query_client_settings).create(
+                    settings=request_settings().with_timeout(timeout))
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        class BadSession(Exception):
+            pass
+
+        sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                              issues=SimpleNamespace(Timeout=TimeoutError, BadSession=BadSession))
+        with patch("cloud_state.time.monotonic", side_effect=lambda: elapsed), self.assertRaises(TimeoutError):
+            query_session_pool(sdk, None)._create_new_session(2)
+        self.assertEqual(timeouts, [2, 1.25])
+
+        started = Event()
+        unblock = Event()
+
+        def delayed_create(session, *, settings):
+            started.set()
+            unblock.wait(2)
+            return session
+
+        with patch.object(Session, "create", delayed_create):
+            try:
+                with self.assertRaises(TimeoutError):
+                    query_session_pool(sdk, None)._create_new_session(0.1)
+                self.assertTrue(started.wait(1))
+                self.assertFalse(closed.is_set())
+            finally:
+                unblock.set()
+                self.assertTrue(closed.wait(1))
+
+        def healthy_create(session, *, settings):
+            nonlocal elapsed
+            timeouts.append(settings.timeout)
+            elapsed += 3
+            return session._attach()
+
+        def healthy_attach(session, first_resp_timeout=600):
+            nonlocal elapsed
+            timeouts.append(first_resp_timeout)
+            if first_resp_timeout < 3:
+                raise AttachTimeout
+            elapsed += 3
+            session.is_active = True
+            return session
+
+        with patch.object(Session, "create", healthy_create), patch.object(Session, "_attach", healthy_attach), \
+                patch("cloud_state.time.monotonic", side_effect=lambda: elapsed):
+            for checkout_timeout, phases in ((None, [None, 600]), (10, [10, 7])):
+                with self.subTest(checkout_timeout=checkout_timeout):
+                    elapsed = 0
+                    timeouts.clear()
+                    query_session_pool(sdk, None)._create_new_session(checkout_timeout)
+                    self.assertEqual(timeouts, phases)
+                    self.assertEqual(elapsed, 6)
+
+        with patch.object(Session, "create", return_value=None), self.assertRaises(BadSession):
+            query_session_pool(sdk, None)._create_new_session(1)
+
+    def test_timed_checkout_selects_a_ready_session_if_either_opening_stalls(self):
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        for winner, spare_inactive in ((0, False), (1, False), (0, True)):
+            with self.subTest(winner=winner, spare_inactive=spare_inactive):
+                opened = []
+                both_started = Event()
+                spare_checked = Event()
+                unblock = Event()
+                closed = Event()
+
+                class Session:
+                    def __init__(self, driver, *, settings):
+                        self.active = False
+
+                    @property
+                    def is_active(self):
+                        if spare_inactive and self is opened[1]:
+                            spare_checked.set()
+                        return self.active
+
+                    def create(self, *, settings):
+                        index = len(opened)
+                        opened.append(self)
+                        if index == 1:
+                            both_started.set()
+                        if spare_inactive and index != 0:
+                            return self
+                        gate = both_started if index == winner else unblock
+                        if spare_inactive:
+                            gate = spare_checked
+                        gate.wait(2)
+                        self.active = True
+                        return self
+
+                    def _close_session(self, *, invalidate):
+                        if invalidate:
+                            self.active = False
+                            closed.set()
+
+                sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                                      issues=SimpleNamespace(Timeout=TimeoutError, BadSession=RuntimeError))
+                try:
+                    ready = query_session_pool(sdk, None)._create_new_session(0.5)
+                    self.assertTrue(both_started.is_set())
+                    self.assertIs(ready, opened[winner])
+                    self.assertTrue(ready.is_active)
+                    self.assertEqual(closed.is_set(), spare_inactive)
+                finally:
+                    unblock.set()
+                self.assertTrue(closed.wait(1))
+
+    def test_timed_checkout_reuses_slot_after_inactive_and_expired_spares(self):
+        sessions = []
+        opening = 0
+        peak_opening = 0
+        lock = Lock()
+        unblock_primary = Event()
+        primary_closed = Event()
+
+        class YdbError(Exception):
+            pass
+
+        class BadSession(YdbError):
+            pass
+
+        class SessionExpired(YdbError):
+            pass
+
+        class Session:
+            def __init__(self, driver, *, settings):
+                self.is_active = False
+
+            def create(self, *, settings):
+                nonlocal opening, peak_opening
+                with lock:
+                    self.index = len(sessions)
+                    sessions.append(self)
+                    opening += 1
+                    peak_opening = max(peak_opening, opening)
+                try:
+                    if self.index == 0:
+                        unblock_primary.wait(3)
+                    if self.index == 2:
+                        raise SessionExpired()
+                    self.is_active = self.index in (0, 3)
+                    return self
+                finally:
+                    with lock:
+                        opening -= 1
+
+            def _close_session(self, *, invalidate):
+                self.is_active = False
+                if self.index == 0:
+                    primary_closed.set()
+
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        issues = SimpleNamespace(Error=YdbError, Timeout=TimeoutError, BadSession=BadSession,
+                                 SessionExpired=SessionExpired, DeadlineExceed=TimeoutError,
+                                 Cancelled=TimeoutError, SessionBusy=TimeoutError)
+        sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                              issues=issues, RetrySettings=Mock(), _errors=Mock())
+        sdk._errors.check_retriable_error.side_effect = (
+            lambda error, settings, attempt: SimpleNamespace(is_retriable=isinstance(error, SessionExpired)))
+        try:
+            ready = query_session_pool(sdk, None)._create_new_session(1.5)
+            self.assertIs(ready, sessions[3])
+            self.assertTrue(ready.is_active)
+            self.assertEqual(len(sessions), 4)
+            self.assertEqual(peak_opening, 2)
+            self.assertEqual({session.attach_deadline for session in sessions}, {ready.attach_deadline})
+            self.assertFalse(primary_closed.is_set())
+        finally:
+            unblock_primary.set()
+        self.assertTrue(primary_closed.wait(1))
+
+    def test_timed_checkout_wakes_when_previous_opening_releases_a_slot(self):
+        phase = 0
+        sessions = [[], []]
+        extra_started = Event()
+        release_extra = Event()
+        extra_closed = Event()
+        unblock_primary = Event()
+
+        class Session:
+            def __init__(self, driver, *, settings):
+                self.phase = phase
+                self.is_active = False
+
+            def create(self, *, settings):
+                opened = sessions[self.phase]
+                self.index = len(opened)
+                opened.append(self)
+                if self.phase == 0:
+                    if self.index == 0:
+                        extra_started.wait(3)
+                    elif self.index == 1:
+                        return self
+                    else:
+                        extra_started.set()
+                        release_extra.wait(3)
+                elif self.index == 0:
+                    unblock_primary.wait(3)
+                self.is_active = True
+                return self
+
+            def _close_session(self, *, invalidate=True):
+                self.is_active = False
+                if self.phase == 0 and self.index == 2:
+                    extra_closed.set()
+
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                              issues=SimpleNamespace(Timeout=TimeoutError, BadSession=RuntimeError))
+        pool = query_session_pool(sdk, None)
+        timer = Timer(0.65, release_extra.set)
+        try:
+            previous = pool._create_new_session(1.8)
+            self.assertIs(previous, sessions[0][0])
+            self.assertTrue(extra_started.is_set())
+            previous._close_session()
+            phase = 1
+            timer.start()
+            ready = pool._create_new_session(0.9)
+            self.assertIs(ready, sessions[1][1])
+            self.assertTrue(release_extra.is_set())
+            self.assertTrue(ready.is_active)
+            self.assertTrue(extra_closed.wait(1))
+        finally:
+            timer.cancel()
+            release_extra.set()
+            unblock_primary.set()
+
+    def test_timed_checkout_waits_when_both_slots_are_initially_occupied(self):
+        sessions = []
+        release = [Event(), Event()]
+        closed = [Event(), Event()]
+
+        class Session:
+            def __init__(self, driver, *, settings):
+                self.is_active = False
+
+            def create(self, *, settings):
+                self.index = len(sessions)
+                sessions.append(self)
+                if self.index < len(release):
+                    release[self.index].wait(2)
+                self.is_active = True
+                return self
+
+            def _close_session(self, *, invalidate=True):
+                self.is_active = False
+                if self.index < len(closed):
+                    closed[self.index].set()
+
+        class Pool:
+            def __init__(self, driver, *, size):
+                self._driver = driver
+                self._query_client_settings = None
+                self._metrics = Mock()
+                self._metrics.measure_create.return_value = nullcontext()
+
+        def request_settings():
+            return SimpleNamespace(with_timeout=lambda value: SimpleNamespace(timeout=value))
+
+        sdk = SimpleNamespace(QuerySessionPool=Pool, QuerySession=Session, BaseRequestSettings=request_settings,
+                              issues=SimpleNamespace(Timeout=TimeoutError, BadSession=RuntimeError))
+        pool = query_session_pool(sdk, None)
+        timer = Timer(0.045, release[0].set)
+        timer_started = False
+
+        def release_one_slot_after_wait_starts(futures, **kwargs):
+            nonlocal timer_started
+            if not timer_started:
+                self.assertEqual(len(futures), 2)
+                timer.start()
+                timer_started = True
+            return wait(futures, **kwargs)
+
+        try:
+            with self.assertRaises(TimeoutError):
+                pool._create_new_session(0.25)
+            self.assertEqual(len(sessions), 2)
+            with patch("cloud_state.wait", side_effect=release_one_slot_after_wait_starts):
+                ready = pool._create_new_session(0.2)
+            self.assertIs(ready, sessions[2])
+            self.assertTrue(ready.is_active)
+            self.assertTrue(closed[0].wait(1))
+            self.assertFalse(closed[1].is_set())
+        finally:
+            timer.cancel()
+            for gate in release:
+                gate.set()
+        self.assertTrue(closed[1].wait(1))
+
+    def test_all_cloud_operations_bound_schema_checkout_checkpoints_and_release(self):
+        with patch("cloud_state.time.monotonic", return_value=0), \
+                patch.object(self.state, "create_schema", wraps=self.state.create_schema) as schema, \
+                patch.object(self.state, "lease", wraps=self.state.lease) as lease, \
+                patch.object(self.state, "save", wraps=self.state.save) as save:
+            self.invoke({"operation": "initialize"})
+            self.invoke({"operation": "health"})
+            self.invoke({"messages": [{"event_metadata": {"event_type": TIMER}}]})
+        schema.assert_called_once_with(deadline=55)
+        self.assertEqual(lease.call_args_list, [
+            call(initialize=True, retry_busy=False, acquire_deadline=55, release_deadline=59),
+            call(initialize=False, retry_busy=False, acquire_deadline=55, release_deadline=59),
+            call(initialize=False, retry_busy=False, acquire_deadline=38, release_deadline=59),
+        ])
+        self.assertEqual([attempt.kwargs["deadline"] for attempt in save.call_args_list], [55, 55])
+
+    def test_timed_state_change_gives_session_checkout_the_operation_budget(self):
+        sdk = Mock()
+        state = YdbState(Mock(), sdk)
+        with patch("cloud_state.time.monotonic", return_value=10):
+            state.change(Mock(), deadline=27)
+        sdk.RetrySettings.assert_called_once_with(max_retries=0, max_session_acquire_timeout=17)
+
+    def test_definitive_acquisition_rejection_skips_retry_and_release(self):
+        class YdbError(Exception):
+            pass
+
+        class Unauthorized(YdbError):
+            pass
+
+        class SchemeError(YdbError):
+            pass
+
+        class SessionBusy(YdbError):
+            pass
+
+        sdk = Mock()
+        sdk.issues = SimpleNamespace(Error=YdbError, Timeout=TimeoutError, DeadlineExceed=TimeoutError,
+                                     Cancelled=TimeoutError, SessionBusy=SessionBusy)
+        sdk._errors.check_retriable_error.return_value = SimpleNamespace(is_retriable=False)
+        state = YdbState(None, sdk)
+        for error in (Unauthorized, SchemeError):
+            with self.subTest(error=error), patch("cloud_state.time.monotonic", return_value=0), \
+                    patch("cloud_state.time.sleep") as sleep, patch.object(state, "release") as release, \
+                    patch.object(state, "acquire", side_effect=error) as acquire, self.assertRaises(error):
+                with state.lease(acquire_deadline=38, release_deadline=59):
+                    self.fail("A definitive acquisition failure must not create a lease")
+            acquire.assert_called_once()
+            release.assert_not_called()
+            sleep.assert_not_called()
+
+    def test_uncertain_acquisition_releases_the_same_holder(self):
+        state = YdbState(None, Mock())
+        row = SimpleNamespace(leased_until=0, holder="", snapshot=b"fixture")
+        with patch("cloud_state.time.monotonic", return_value=0), \
+                patch.object(state, "change", side_effect=lambda callback, *args, **kwargs: callback(None, row)), \
+                patch.object(state, "commit", side_effect=TimeoutError) as commit, \
+                patch.object(state, "release") as release, self.assertRaises(TimeoutError):
+            with state.lease(acquire_deadline=0.2, release_deadline=59):
+                self.fail("The lease must be confirmed before it can be used")
+        holder = commit.call_args.args[2]["$holder"]
+        release.assert_called_once_with(holder, deadline=59)
+
+    def test_lease_retries_busy_once_and_other_failures_never(self):
+        state = YdbState(None, Mock())
+        for error, retry_busy, attempts in ((StateBusy, True, 2), (StateBusy, False, 1),
+                                           (StateUnavailable, True, 1)):
+            with self.subTest(error=error, retry_busy=retry_busy), \
+                    patch.object(state, "acquire", side_effect=error) as acquire, \
+                    patch.object(state, "release") as release, patch("cloud_state.time.sleep") as sleep:
+                with self.assertRaises(error), state.lease(retry_busy=retry_busy):
+                    self.fail("No lease should reach the handler")
+                self.assertEqual(acquire.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+                release.assert_not_called()
 
     def test_partial_existing_state_fails_health_and_timer_without_saving(self):
         self.invoke({"operation": "initialize"})
@@ -248,21 +955,21 @@ class CloudTest(unittest.TestCase):
 
     def test_one_time_health_rechecks_expiry_after_checkpoint(self):
         self.invoke({"operation": "initialize"})
-        deadline = self.now + 1
+        expires_at = self.now + 1
         self.settings["approved_issue"] = {
             "reference": "fixture-boundary", "issuer_id": TRAINER, "amount_rubles": 875,
-            "expires_at": datetime.fromtimestamp(deadline, timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
         }
         save = self.state.save
 
-        def save_at_deadline(holder, data):
+        def save_at_deadline(holder, data, *, deadline=None):
             save(holder, data)
-            self.now = deadline
+            self.now = expires_at
 
         with patch.object(self.state, "save", side_effect=save_at_deadline), \
                 self.assertRaisesRegex(ValueError, "Срок согласованной выдачи истёк"):
             self.invoke({"operation": "health"})
-        self.assertEqual(self.now, deadline)
+        self.assertEqual(self.now, expires_at)
         self.assertEqual(self.stored_attempts(), [])
         self.assertEqual(self.provider.creations, [])
         self.assertEqual(self.api.history, [])
@@ -308,18 +1015,18 @@ class CloudTest(unittest.TestCase):
 
     def test_one_time_approval_expiring_during_checkpoint_never_reaches_life_pay(self):
         self.invoke({"operation": "initialize"})
-        deadline = self.now + 1
+        expires_at = self.now + 1
         self.settings["approved_issue"] = {
             "reference": "one-approved", "issuer_id": TRAINER, "amount_rubles": 875,
-            "expires_at": datetime.fromtimestamp(deadline, timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
         }
         self.invoke(self.telegram(TRAINER))
         self.invoke(self.telegram(TRAINER, label="Согласованный счёт · 875 ₽"))
         save = self.state.save
 
-        def slow_checkpoint(holder, snapshot):
+        def slow_checkpoint(holder, snapshot, *, deadline=None):
             save(holder, snapshot)
-            self.now = deadline
+            self.now = expires_at
 
         with patch.object(self.state, "save", side_effect=slow_checkpoint):
             self.invoke(self.telegram(TRAINER, label="Получить ссылку"))

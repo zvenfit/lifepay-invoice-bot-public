@@ -9,7 +9,7 @@ import ydb.iam
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cloud_function import TIMER
-from cloud_state import LEASE_SECONDS, StateUnavailable, YdbState, restore_pair
+from cloud_state import LEASE_SECONDS, StateUnavailable, YdbState, query_session_pool, restore_pair
 from database import connection
 from test_cloud import CloudTest
 
@@ -63,7 +63,7 @@ def main():
     driver = ydb.Driver(endpoint="grpc://127.0.0.1:2136", database="/local", credentials=ydb.AnonymousCredentials())
     try:
         driver.wait(timeout=45)
-        with ydb.QuerySessionPool(driver, size=2) as pool:
+        with query_session_pool(ydb, driver) as pool:
             check(pool)
     finally:
         driver.stop()
