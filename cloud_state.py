@@ -198,11 +198,19 @@ class YdbState:
 
         def acquire_snapshot():
             if acquire_deadline is None:
-                return self.acquire(holder, initialize=initialize)
+                try:
+                    return self.acquire(holder, initialize=initialize)
+                except StateBusy:
+                    if not retry_busy:
+                        raise
+                    time.sleep(BUSY_RETRY_DELAY)
+                    return self.acquire(holder, initialize=initialize)
+            # The update has no effects yet. Wait for the previous holder within this invocation's budget.
             return retry_state_change(
                 lambda deadline: self.acquire(holder, initialize=initialize, deadline=deadline,
                                               note_possible_commit=note_possible_commit),
-                acquire_deadline, retryable=self.retryable)
+                acquire_deadline, retryable=lambda error: (
+                    (retry_busy and isinstance(error, StateBusy)) or self.retryable(error)))
 
         def release_holder():
             if release_deadline is None:
@@ -212,14 +220,7 @@ class YdbState:
                                    release_deadline, retryable=self.retryable)
 
         try:
-            try:
-                snapshot = acquire_snapshot()
-            except StateBusy:
-                if not retry_busy:
-                    raise
-                # No Telegram event or external effect has been processed yet.
-                time.sleep(BUSY_RETRY_DELAY)
-                snapshot = acquire_snapshot()
+            snapshot = acquire_snapshot()
         except Exception:
             if may_hold_lease:
                 release_holder()

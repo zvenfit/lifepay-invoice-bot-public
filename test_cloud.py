@@ -125,18 +125,59 @@ class CloudTest(unittest.TestCase):
         report = self.telegram(OWNER, label="Отчёт за месяц")
         self.api.history.clear()
         state = YdbState(None, Mock())
-        with patch.object(state, "acquire", side_effect=[StateBusy(), self.state.data]) as acquire, \
+        elapsed = 0
+        attempts = []
+
+        def wait_for_lease(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def acquire_after_start(holder, *, initialize, deadline, note_possible_commit):
+            attempts.append(elapsed)
+            self.assertEqual(self.api.history, [])
+            if elapsed < 1.5:
+                raise StateBusy()
+            note_possible_commit()
+            return self.state.data
+
+        with patch.object(state, "acquire", side_effect=acquire_after_start) as acquire, \
                 patch.object(state, "save"), patch.object(state, "release") as release, \
-                patch("cloud_state.time.sleep") as sleep, patch("cloud_state.time.monotonic", return_value=0):
+                patch("cloud_state.time.sleep", side_effect=wait_for_lease), \
+                patch("cloud_state.time.monotonic", side_effect=lambda: elapsed):
             run(report, "telegram", state, self.settings, self.api, self.provider,
                 login=self.login, clock=lambda: self.now, deadline=38)
 
         holder = acquire.call_args.args[0]
+        self.assertEqual(attempts, [0, 0.25, 0.75, 1.75])
         self.assertEqual(acquire.call_args_list, [call(holder, initialize=False, deadline=38,
-                                                      note_possible_commit=ANY)] * 2)
-        sleep.assert_called_once_with(1)
+                                                      note_possible_commit=ANY)] * len(attempts))
         release.assert_called_once_with(holder, deadline=59)
         self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery", "editMessageText"])
+
+    def test_timed_lease_retries_busy_only_for_telegram_within_the_acquire_deadline(self):
+        state = YdbState(None, Mock())
+        for error, retry_busy, expected in ((StateBusy, True, [0, 0.25, 0.75, 1.75]),
+                                            (StateBusy, False, [0]), (StateUnavailable, True, [0])):
+            with self.subTest(error=error, retry_busy=retry_busy):
+                elapsed = 0
+                attempts = []
+
+                def wait_for_lease(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                def occupied(*args, **kwargs):
+                    attempts.append(elapsed)
+                    raise error()
+
+                with patch.object(state, "acquire", side_effect=occupied), patch.object(state, "release") as release, \
+                        patch("cloud_state.time.sleep", side_effect=wait_for_lease), \
+                        patch("cloud_state.time.monotonic", side_effect=lambda: elapsed), self.assertRaises(error):
+                    with state.lease(retry_busy=retry_busy, acquire_deadline=2, release_deadline=5):
+                        self.fail("No lease should reach the handler")
+                self.assertEqual(attempts, expected)
+                self.assertLess(elapsed, 2)
+                release.assert_not_called()
 
     def test_route_probe_time_counts_towards_report_deadline(self):
         self.invoke({"operation": "initialize"})
