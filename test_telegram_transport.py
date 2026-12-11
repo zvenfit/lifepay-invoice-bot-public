@@ -226,6 +226,40 @@ class TelegramTransportTests(unittest.TestCase):
         self.assertIs(route.choice, choice)
         self.tls_socket.sendall.assert_not_called()
 
+    def test_full_socket_timeout_crossing_deadline_rechecks_route(self):
+        route = telegram_route("192.0.2.1")
+        peer = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))
+        response = Mock(spec=BytesIO)
+        self.tls_socket.makefile.return_value = response
+        for phase, operation in (("tcp", self.raw_socket.connect), ("tls", self.wrap),
+                                 ("write", self.tls_socket.sendall), ("read", response.readinto)):
+            timeout = 3 if phase == "tcp" else 10
+            sock = self.raw_socket if phase in ("tcp", "tls") else self.tls_socket
+            start = 50 - timeout - 0.001
+            with self.subTest(phase=phase), patch("telegram_transport.time.monotonic", return_value=start) as clock, \
+                    patch("socket.getaddrinfo", return_value=[peer]), patch("socket.socket", return_value=self.raw_socket):
+                route.choice = (300, "192.0.2.9")
+
+                def full_timeout(*args, **kwargs):
+                    self.assertEqual(sock.settimeout.call_args.args[0], timeout)
+                    clock.return_value += timeout + 0.002
+                    raise socket.timeout()
+
+                api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+                operation.side_effect = full_timeout
+                try:
+                    with self.assertRaises(TelegramAPIError) as failed:
+                        api.call("answerCallbackQuery", {"callback_query_id": "fixture"})
+                finally:
+                    operation.side_effect = None
+                self.assertEqual(isinstance(failed.exception, TelegramNotSent), phase in ("tcp", "tls"))
+                self.assertIsNone(route.choice)
+                with patch.object(route, "probe", return_value="192.0.2.10") as probe:
+                    next_api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=100)
+                    next_api.prepare_route()
+                probe.assert_called_once_with(False, 100)
+                self.assertEqual(next_api._https.peer, "192.0.2.10")
+
     def test_ack_deadline_during_http_keeps_route_for_next_update(self):
         route = telegram_route("192.0.2.1")
         peer = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))

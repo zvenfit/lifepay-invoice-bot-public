@@ -27,6 +27,7 @@ from ops import backup
 from scripts.cloud_package import MODULES, package, prepare_import, verify_version
 from scripts.deploy_cloud import (CREATE_VERSION_METADATA, DeploymentError, FUNCTIONS, exchange, publish, request,
                                   select_candidate, version_creation_key)
+from telegram_bot import BUTTON_TTL
 from telegram_transport import TelegramAPIError, TelegramNotSent
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
 
@@ -241,6 +242,39 @@ class CloudTest(unittest.TestCase):
                         self.assertIs(failed.exception, failure)
                 self.assertIn("ValueError", logs.output[0])
                 self.assertNotIn("private response details", logs.output[0])
+
+    def test_pending_report_survives_button_expiry_and_malformed_ack(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        new_click = self.telegram(OWNER, label="Отчёт за месяц")
+        self.now += BUTTON_TTL - 30
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(report)
+        original = self.api.last(OWNER)
+        self.now += 60
+        self.api.history.clear()
+        self.invoke(new_click)
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+        self.assertIn("устарела", self.api.history[0][1]["text"])
+
+        calls = []
+        send = self.api.call
+
+        def malformed_ack(method, params):
+            calls.append((method, self.state.holder is not None))
+            if method == "answerCallbackQuery":
+                raise ValueError("Invalid IPv6 URL")
+            return send(method, params)
+
+        with patch.object(self.api, "call", side_effect=malformed_ack) as transport, self.assertLogs(level="WARNING"):
+            self.assertTrue(self.invoke(report)["ok"])
+        self.assertEqual(calls, [("editMessageText", True), ("answerCallbackQuery", False)])
+        transport.assert_called_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
+        self.assertEqual(self.api.last(OWNER), original)
+        self.invoke(report)
+        self.assertEqual(sum(method == "editMessageText" for method, _ in self.api.history), 1)
 
     def test_report_ack_is_skipped_when_release_reaches_telegram_deadline(self):
         self.invoke({"operation": "initialize"})

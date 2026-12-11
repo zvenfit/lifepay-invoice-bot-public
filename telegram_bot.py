@@ -108,6 +108,19 @@ class TelegramBot:
         return db.execute("""SELECT spec FROM telegram_buttons WHERE ? = token AND actor=?
                              AND expires_at>? AND used=0""", (button_key, actor, now)).fetchone()
 
+    @staticmethod
+    def report_callback(db, actor, query_id, active):
+        if active:
+            return json.loads(active["spec"])["action"] == "report"
+        # The button may expire while Telegram retries an already accepted report.
+        pending = db.execute("SELECT reply FROM telegram_updates WHERE callback_id=? AND reply IS NOT NULL",
+                             (query_id,)).fetchone()
+        if not pending:
+            return False
+        reply = json.loads(pending["reply"])
+        gate = reply.get("_gate")
+        return reply.get("chat_id") == actor and isinstance(gate, list) and gate[:1] == ["report"]
+
     def process_update(self, update, *, defer_report_ack=None):
         uid = update_number(update)
         event = private_event(update) if uid is not None else None
@@ -118,12 +131,13 @@ class TelegramBot:
         if query_id:
             with connection(self.path) as db:
                 active = self.active_button(db, actor, button_key, now)
+                defer = defer_report_ack is not None and self.report_callback(db, actor, query_id, active)
             ack = {"callback_query_id": query_id}
-            if not active:
-                ack["text"] = "Кнопка уже использована или устарела. Откройте /start."
-            if defer_report_ack is not None and active and json.loads(active["spec"])["action"] == "report":
+            if defer:
                 defer_report_ack(ack)
             else:
+                if not active:
+                    ack["text"] = "Кнопка уже использована или устарела. Откройте /start."
                 self.answer_callback(ack)
         with connection(self.path, write=True) as db:
             db.execute("DELETE FROM telegram_updates WHERE reply IS NULL AND received_at<?",
