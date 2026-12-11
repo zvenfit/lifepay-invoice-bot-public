@@ -206,6 +206,26 @@ class TelegramTransportTests(unittest.TestCase):
         self.assertEqual(self.raw_socket.settimeout.call_args_list, [call(2), call(1)])
         self.tls_socket.sendall.assert_not_called()
 
+    def test_ack_connection_exhausting_its_budget_keeps_cached_route(self):
+        route = telegram_route("192.0.2.1")
+        choice = route.choice = (300, "192.0.2.1")
+        fallback = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+        with patch("telegram_transport.time.monotonic", return_value=49) as clock, \
+                patch("socket.getaddrinfo", return_value=[fallback]) as resolve, \
+                patch("socket.socket", return_value=self.raw_socket):
+            def connect_timeout(_):
+                clock.return_value = 50
+                raise TimeoutError
+
+            self.raw_socket.connect.side_effect = connect_timeout
+            api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+            with self.assertRaises(TelegramNotSent):
+                api.call("answerCallbackQuery", {"callback_query_id": "fixture"})
+
+        resolve.assert_called_once()
+        self.assertIs(route.choice, choice)
+        self.tls_socket.sendall.assert_not_called()
+
     def test_second_dns_address_cannot_start_after_budget_expires(self):
         primary = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))
         secondary = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 443))

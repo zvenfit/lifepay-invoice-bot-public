@@ -108,22 +108,21 @@ class TelegramBot:
         return db.execute("""SELECT spec FROM telegram_buttons WHERE ? = token AND actor=?
                              AND expires_at>? AND used=0""", (button_key, actor, now)).fetchone()
 
-    def process_update(self, update, *, defer_report_ack=False):
+    def process_update(self, update, *, defer_report_ack=None):
         uid = update_number(update)
         event = private_event(update) if uid is not None else None
         if not event:
             return
         actor, message_id, query_id, button_key, message = event
         now = self.clock()
-        report_ack = None
         if query_id:
             with connection(self.path) as db:
                 active = self.active_button(db, actor, button_key, now)
             ack = {"callback_query_id": query_id}
             if not active:
                 ack["text"] = "Кнопка уже использована или устарела. Откройте /start."
-            if defer_report_ack and active and json.loads(active["spec"])["action"] == "report":
-                report_ack = ack
+            if defer_report_ack is not None and active and json.loads(active["spec"])["action"] == "report":
+                defer_report_ack(ack)
             else:
                 self.answer_callback(ack)
         with connection(self.path, write=True) as db:
@@ -151,7 +150,6 @@ class TelegramBot:
                 reply_id = uid
         if reply:
             self.deliver(reply_id, reply)
-        return report_ack
 
     def answer_callback(self, ack):
         try:

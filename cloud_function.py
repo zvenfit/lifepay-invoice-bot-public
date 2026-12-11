@@ -1,5 +1,6 @@
 """Private Cloud Functions entry point for Telegram updates and scheduled reads."""
 from base64 import b64decode
+from contextlib import ExitStack
 import json
 import logging
 import os
@@ -57,7 +58,7 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
 
     if operation == "telegram":
         check_deadline()
-    with TemporaryDirectory(prefix="zvenfit-function-") as temporary:
+    with TemporaryDirectory(prefix="zvenfit-function-") as temporary, ExitStack() as after_lease:
         directory = Path(temporary)
         config = Config.parse({**settings, "data_dir": str(directory)}, directory)
         checking_approval = operation == "health" and config.approved_issue is not None
@@ -124,11 +125,20 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 invalidate_telegram_actions(telegram)
             bot = TelegramBot(Chat(billing), CheckpointedTelegram(api, before_telegram_effect), telegram, clock=clock)
             provider_answered = None
-            report_ack = None
             if operation == "telegram":
                 check_deadline()
+                telegram_deadline = deadline + TELEGRAM_IO_TIMEOUT - EFFECT_TIMEOUT
+
+                def defer_report_ack(ack):
+                    def answer():
+                        if time.monotonic() < telegram_deadline:
+                            bot.answer_callback(ack)
+
+                    # Run after the lease exits, including when processing raises.
+                    after_lease.callback(answer)
+
                 try:
-                    report_ack = bot.process_update(event, defer_report_ack=True)
+                    bot.process_update(event, defer_report_ack=defer_report_ack)
                 except TelegramAPIError:
                     # Preserve the bot's decision about retrying this reply before releasing the lease.
                     checkpoint()
@@ -138,9 +148,6 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 provider_answered = billing.sync(stop_requested=lambda: time.monotonic() >= deadline)
             if needs_seed or operation == "timer" or (checking_approval and billing.approval_added):
                 checkpoint()
-        # A slow confirmation should not delay the report or keep its lease occupied.
-        if report_ack is not None:
-            bot.answer_callback(report_ack)
     if provider_answered is False:
         raise StateUnavailable("LIFE PAY не вернул корректных статусов")
     if checking_approval and config.approved_issue.is_expired(clock()):

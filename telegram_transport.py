@@ -193,6 +193,8 @@ class TelegramHTTPSConnection(HTTPSConnection):
             try:
                 return self.connect_to(preferred)
             except OSError:
+                # Exhausting the invocation budget does not establish a bad route.
+                remaining_timeout(self.timeout, self.deadline)
                 self.routes.invalidate()
         try:
             self.connect_to()

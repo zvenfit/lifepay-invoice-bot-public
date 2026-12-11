@@ -178,6 +178,66 @@ class CloudTest(unittest.TestCase):
         self.assertIn("Отчёт за месяц", self.api.last(OWNER)["text"])
         self.assertEqual(self.provider.creations, [])
 
+    def test_report_ack_is_attempted_after_failure_outside_the_lease(self):
+        self.invoke({"operation": "initialize"})
+        send, save, lease = self.api.call, self.state.save, self.state.lease
+        for stage in ("delivery", "checkpoint", "release"):
+            with self.subTest(stage=stage):
+                self.invoke(self.telegram(OWNER))
+                report = self.telegram(OWNER, label="Отчёт за месяц")
+                primary_error = TelegramAPIError(503) if stage == "delivery" else StateUnavailable(stage)
+                calls = []
+
+                def telegram_call(method, params):
+                    calls.append((method, self.state.holder is not None))
+                    if method == "answerCallbackQuery":
+                        self.assertEqual(params, {"callback_query_id": report["callback_query"]["id"]})
+                        raise TelegramAPIError(400)
+                    result = send(method, params)
+                    if stage == "delivery":
+                        raise primary_error  # Telegram may have delivered the edit before the reply was lost.
+                    return result
+
+                def save_state(*args, **kwargs):
+                    if stage == "checkpoint" and calls:
+                        raise primary_error
+                    return save(*args, **kwargs)
+
+                @contextmanager
+                def release_state(**kwargs):
+                    with lease(**kwargs) as held:
+                        yield held
+                    if stage == "release":
+                        raise primary_error
+
+                with patch.object(self.api, "call", side_effect=telegram_call), \
+                        patch.object(self.state, "save", side_effect=save_state), \
+                        patch.object(self.state, "lease", release_state), self.assertRaises(type(primary_error)) as failed:
+                    self.invoke(report)
+                self.assertIs(failed.exception, primary_error)
+                self.assertEqual(calls, [("editMessageText", True), ("answerCallbackQuery", False)])
+
+    def test_report_ack_is_skipped_when_release_reaches_telegram_deadline(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        self.api.history.clear()
+        elapsed = 34
+        lease = self.state.lease
+
+        @contextmanager
+        def delayed_release(**kwargs):
+            nonlocal elapsed
+            with lease(**kwargs) as held:
+                yield held
+            elapsed = 50
+
+        with patch.object(self.state, "lease", delayed_release), \
+                patch("cloud_function.time.monotonic", side_effect=lambda: elapsed):
+            self.assertTrue(run(report, "telegram", self.state, self.settings, self.api, self.provider,
+                                login=self.login, clock=lambda: self.now, deadline=38)["ok"])
+        self.assertEqual([method for method, _ in self.api.history], ["editMessageText"])
+
     def test_timed_lease_retries_busy_only_for_telegram_within_the_acquire_deadline(self):
         state = YdbState(None, Mock())
         for error, retry_busy, expected in ((StateBusy, True, [0, 0.25, 0.75, 1.75]),
@@ -218,10 +278,12 @@ class CloudTest(unittest.TestCase):
             elapsed += 18
 
         monthly_report = Billing.monthly_report
+        report_delay = 22
 
         def calculate_report(billing, month, page=0):
-            nonlocal elapsed
-            elapsed += 22
+            nonlocal elapsed, report_delay
+            elapsed += report_delay
+            report_delay = 0
             return monthly_report(billing, month, page)
 
         with patch.dict("os.environ", env, clear=True), patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
@@ -232,7 +294,7 @@ class CloudTest(unittest.TestCase):
                 patch("cloud_function.LifePay", return_value=self.provider), self.assertLogs(level="ERROR"):
             with self.assertRaisesRegex(RuntimeError, "Облачный вызов не завершён"):
                 handler(report, None)
-        self.assertEqual(self.api.history, [])
+        self.assertEqual(self.api.history, [("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})])
 
     def test_start_keeps_the_reply_when_the_checkpoint_crosses_the_deadline(self):
         self.invoke({"operation": "initialize"})
