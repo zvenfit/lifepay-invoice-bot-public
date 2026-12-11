@@ -94,6 +94,14 @@ def remaining_timeout(timeout, deadline):
     return min(timeout, remaining)
 
 
+def timed_out_at_deadline(error, deadline):
+    # urllib wraps socket failures during the request, while reads may raise directly.
+    if isinstance(error, URLError):
+        error = error.reason
+    return (isinstance(error, (TimeoutError, socket.timeout)) and deadline is not None
+            and time.monotonic() >= deadline)
+
+
 def resolve_before(address, timeout, deadline):
     remaining_timeout(timeout, deadline)
     try:
@@ -192,9 +200,9 @@ class TelegramHTTPSConnection(HTTPSConnection):
         if preferred is not None:
             try:
                 return self.connect_to(preferred)
-            except OSError:
-                # Exhausting the invocation budget does not establish a bad route.
-                remaining_timeout(self.timeout, self.deadline)
+            except OSError as error:
+                if timed_out_at_deadline(error, self.deadline):
+                    raise
                 self.routes.invalidate()
         try:
             self.connect_to()
@@ -313,9 +321,9 @@ class TelegramAPI:
                     raw = error.read(16384)
             except (OSError, HTTPException):
                 raise TelegramAPIError(code) from None
-        except (OSError, URLError, HTTPException):
-            if self._https:
-                # The next invocation can probe again. This POST may have reached Telegram.
+        except (OSError, URLError, HTTPException) as error:
+            # A local deadline can expire even while a healthy route is returning a reply.
+            if self._https and not timed_out_at_deadline(error, self._https.deadline):
                 self._https.invalidate()
             raise TelegramAPIError(None) from None
         try:

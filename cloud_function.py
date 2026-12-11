@@ -131,8 +131,13 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
 
                 def defer_report_ack(ack):
                     def answer():
-                        if time.monotonic() < telegram_deadline:
+                        if time.monotonic() >= telegram_deadline:
+                            return
+                        try:
                             bot.answer_callback(ack)
+                        except Exception as error:
+                            # An optional acknowledgement must preserve the outcome of the report.
+                            logging.warning("Сбой подтверждения нажатия в Telegram (%s)", type(error).__name__)
 
                     # Run after the lease exits, including when processing raises.
                     after_lease.callback(answer)

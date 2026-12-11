@@ -226,6 +226,40 @@ class TelegramTransportTests(unittest.TestCase):
         self.assertIs(route.choice, choice)
         self.tls_socket.sendall.assert_not_called()
 
+    def test_ack_deadline_during_http_keeps_route_for_next_update(self):
+        route = telegram_route("192.0.2.1")
+        peer = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))
+        for phase in ("write", "after_headers", "read"):
+            with self.subTest(phase=phase), patch("telegram_transport.time.monotonic", return_value=49) as clock, \
+                    patch("socket.getaddrinfo", return_value=[peer]), patch("socket.socket", return_value=self.raw_socket):
+                choice = route.choice = (300, "192.0.2.9")
+                self.tls_socket.reset_mock()
+
+                def send(data):
+                    if phase == "write":
+                        clock.return_value = 50
+                        raise socket.timeout()
+                    if phase == "after_headers":
+                        clock.return_value = 50
+
+                class LateResponse(BytesIO):
+                    def readinto(self, buffer):
+                        count = super().readinto(buffer)
+                        clock.return_value = 50
+                        return count
+
+                self.tls_socket.sendall.side_effect = send
+                self.tls_socket.makefile.return_value = LateResponse(self.reply)
+                api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+                with self.assertRaises(TelegramAPIError) as failed:
+                    api.call("answerCallbackQuery", {"callback_query_id": "fixture"})
+                self.assertNotIsInstance(failed.exception, TelegramNotSent)
+                self.assertEqual(self.tls_socket.sendall.call_count, 2 if phase == "read" else 1)
+                self.assertIs(route.choice, choice)
+                with patch.object(route, "probe") as probe:
+                    TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=100).prepare_route()
+                probe.assert_not_called()
+
     def test_second_dns_address_cannot_start_after_budget_expires(self):
         primary = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))
         secondary = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 443))

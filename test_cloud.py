@@ -166,14 +166,14 @@ class CloudTest(unittest.TestCase):
             nonlocal elapsed
             observed.append((method, elapsed, self.state.holder is not None))
             if method == "answerCallbackQuery":
-                self.assertEqual(params, {"callback_query_id": report["callback_query"]["id"]})
                 elapsed += 5
                 raise TelegramAPIError(None)
             return original_call(method, params)
 
-        with patch.object(self.api, "call", side_effect=telegram_call), \
+        with patch.object(self.api, "call", side_effect=telegram_call) as transport, \
                 patch("cloud_function.time.monotonic", side_effect=lambda: elapsed):
             self.assertTrue(self.invoke(report)["ok"])
+        transport.assert_called_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
         self.assertEqual(observed, [("editMessageText", 0, True), ("answerCallbackQuery", 0, False)])
         self.assertIn("Отчёт за месяц", self.api.last(OWNER)["text"])
         self.assertEqual(self.provider.creations, [])
@@ -191,7 +191,6 @@ class CloudTest(unittest.TestCase):
                 def telegram_call(method, params):
                     calls.append((method, self.state.holder is not None))
                     if method == "answerCallbackQuery":
-                        self.assertEqual(params, {"callback_query_id": report["callback_query"]["id"]})
                         raise TelegramAPIError(400)
                     result = send(method, params)
                     if stage == "delivery":
@@ -210,12 +209,38 @@ class CloudTest(unittest.TestCase):
                     if stage == "release":
                         raise primary_error
 
-                with patch.object(self.api, "call", side_effect=telegram_call), \
+                with patch.object(self.api, "call", side_effect=telegram_call) as transport, \
                         patch.object(self.state, "save", side_effect=save_state), \
                         patch.object(self.state, "lease", release_state), self.assertRaises(type(primary_error)) as failed:
                     self.invoke(report)
                 self.assertIs(failed.exception, primary_error)
+                transport.assert_called_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
                 self.assertEqual(calls, [("editMessageText", True), ("answerCallbackQuery", False)])
+
+    def test_malformed_callback_response_preserves_report_result(self):
+        self.invoke({"operation": "initialize"})
+        send = self.api.call
+
+        def telegram_call(method, params):
+            if method == "answerCallbackQuery":
+                # urllib can raise ValueError while parsing a malformed redirect.
+                raise ValueError("private response details")
+            return send(method, params)
+
+        for failure in (None, TelegramAPIError(503)):
+            with self.subTest(failure=failure):
+                self.invoke(self.telegram(OWNER))
+                report = self.telegram(OWNER, label="Отчёт за месяц")
+                self.api.failure = failure
+                with patch.object(self.api, "call", side_effect=telegram_call), self.assertLogs(level="WARNING") as logs:
+                    if failure is None:
+                        self.assertTrue(self.invoke(report)["ok"])
+                    else:
+                        with self.assertRaises(TelegramAPIError) as failed:
+                            self.invoke(report)
+                        self.assertIs(failed.exception, failure)
+                self.assertIn("ValueError", logs.output[0])
+                self.assertNotIn("private response details", logs.output[0])
 
     def test_report_ack_is_skipped_when_release_reaches_telegram_deadline(self):
         self.invoke({"operation": "initialize"})
