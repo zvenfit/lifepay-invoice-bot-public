@@ -28,7 +28,7 @@ from scripts.cloud_package import MODULES, package, prepare_import, verify_versi
 from scripts.deploy_cloud import (CREATE_VERSION_METADATA, DeploymentError, FUNCTIONS, exchange, publish, request,
                                   select_candidate, version_creation_key)
 from telegram_bot import BUTTON_TTL
-from telegram_transport import TelegramAPIError, TelegramNotSent
+from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
 
 
@@ -275,6 +275,63 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(self.api.last(OWNER), original)
         self.invoke(report)
         self.assertEqual(sum(method == "editMessageText" for method, _ in self.api.history), 1)
+
+    def test_delivered_report_retry_after_expiry_only_acknowledges_outside_lease(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        fresh_click = self.telegram(OWNER, label="Отчёт за месяц")
+        self.now += BUTTON_TTL - 30
+        self.invoke(report)
+        self.now += 60
+        self.invoke(fresh_click)
+        self.assertIn("устарела", self.api.history[-1][1]["text"])
+
+        holders = []
+
+        def malformed_ack(method, params):
+            holders.append(self.state.holder)
+            raise ValueError("Invalid IPv6 URL")
+
+        with patch.object(self.api, "call", side_effect=malformed_ack) as transport, self.assertLogs(level="WARNING"):
+            self.assertTrue(self.invoke(report)["ok"])
+        self.assertEqual(holders, [None])
+        transport.assert_called_once_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
+
+    def test_incomplete_edit_error_retries_report_without_sending_a_copy(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        self.api.history.clear()
+        self.api.failure = TelegramAPIError(None)  # The edit may already be visible.
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(report)
+        original = self.api.last(OWNER)
+        api = TelegramAPI("54321:fixture")
+        send = self.api.call
+
+        def retry(method, params):
+            if method == "editMessageText":
+                self.assertEqual(params, original)
+                return api.call(method, params)
+            return send(method, params)
+
+        def bad_request(body):
+            return HTTPError("https://example.invalid", 400, "Bad Request", {}, body)
+
+        stalled = BytesIO()
+        stalled.read = Mock(side_effect=SocketTimeout())
+        unchanged = BytesIO(b'{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}')
+        with patch.object(self.api, "call", side_effect=retry) as calls, \
+                patch.object(api._opener, "open", side_effect=[bad_request(stalled), bad_request(unchanged)]):
+            with self.assertRaises(TelegramAPIError) as failed:
+                self.invoke(report)
+            self.assertTrue(failed.exception.retryable)
+            self.assertTrue(self.invoke(report)["ok"])
+            self.assertTrue(self.invoke(report)["ok"])
+        methods = [args[0] for args, _ in calls.call_args_list]
+        self.assertEqual(methods.count("editMessageText"), 2)
+        self.assertNotIn("sendMessage", methods)
 
     def test_report_ack_is_skipped_when_release_reaches_telegram_deadline(self):
         self.invoke({"operation": "initialize"})

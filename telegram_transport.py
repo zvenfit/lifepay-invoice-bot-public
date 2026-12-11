@@ -7,7 +7,7 @@ import json
 import re
 import socket
 import time
-from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from ipaddress import IPv4Address, ip_address
 from threading import BoundedSemaphore, Thread
 from urllib.error import HTTPError, URLError
@@ -18,6 +18,7 @@ API_HOST = "api.telegram.org"
 FALLBACK_CONNECT_TIMEOUT = 3
 ROUTE_PROBE_TIMEOUT = 2
 ROUTE_CACHE_TTL = 300
+MAX_ERROR_BODY = 16384
 # A timed-out libc lookup can keep running. Limit those workers and leave numeric routes available.
 DNS_SLOTS = BoundedSemaphore(2)
 
@@ -314,6 +315,12 @@ class TelegramAPI:
         if self._https and self._https.cache and (not getproxies().get("https") or proxy_bypass(API_HOST)):
             self._https.prepare()
 
+    def _invalidate_on_failure(self, error):
+        # urllib wraps failures during the request, while reads may raise directly.
+        cause = error.reason if isinstance(error, URLError) else error
+        if self._https and not isinstance(cause, TelegramDeadlineExceeded):
+            self._https.invalidate()
+
     def call(self, method, params):
         if method not in ("getUpdates", "sendMessage", "editMessageText", "answerCallbackQuery"):
             raise ValueError("Неизвестный метод Telegram Bot API")
@@ -328,16 +335,23 @@ class TelegramAPI:
             code = error.code
             if self._https and 500 <= code < 600:
                 self._https.invalidate()
+            # A bare 400 may mean "message is not modified". Only a decoded
+            # Telegram rejection can justify sending a new message instead.
+            if method == "editMessageText" and code == 400:
+                code = None
             try:
                 with error:
-                    raw = error.read(16384)
-            except (OSError, HTTPException):
+                    raw = error.read(MAX_ERROR_BODY + 1)
+                    if len(raw) > MAX_ERROR_BODY:
+                        raise TelegramAPIError(code) from None
+                    # A bounded HTTPResponse.read can return early on EOF.
+                    if getattr(error.fp, "length", None):
+                        raise IncompleteRead(raw)
+            except (OSError, HTTPException) as failure:
+                self._invalidate_on_failure(failure)
                 raise TelegramAPIError(code) from None
         except (OSError, URLError, HTTPException) as error:
-            # urllib wraps failures during the request, while reads may raise directly.
-            cause = error.reason if isinstance(error, URLError) else error
-            if self._https and not isinstance(cause, TelegramDeadlineExceeded):
-                self._https.invalidate()
+            self._invalidate_on_failure(error)
             raise TelegramAPIError(None) from None
         try:
             payload = json.loads(raw)
@@ -351,6 +365,9 @@ class TelegramAPI:
         retry = parameters.get("retry_after") if isinstance(parameters, dict) else None
         description = payload.get("description", "")
         code = payload.get("error_code", code)
+        if method == "editMessageText" and code == 400 and (
+                payload.get("ok") is not False or not isinstance(description, str) or not description.strip()):
+            raise TelegramAPIError(None)
         raise TelegramAPIError(code if type(code) is int else 502,
                                retry if type(retry) is int and retry > 0 else None,
                                not_modified=code == 400 and isinstance(description, str)

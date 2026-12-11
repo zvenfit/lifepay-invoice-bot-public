@@ -109,15 +109,17 @@ class TelegramBot:
                              AND expires_at>? AND used=0""", (button_key, actor, now)).fetchone()
 
     @staticmethod
-    def report_callback(db, actor, query_id, active):
+    def should_defer_ack(db, actor, query_id, active):
         if active:
             return json.loads(active["spec"])["action"] == "report"
         # The button may expire while Telegram retries an already accepted report.
-        pending = db.execute("SELECT reply FROM telegram_updates WHERE callback_id=? AND reply IS NOT NULL",
-                             (query_id,)).fetchone()
-        if not pending:
+        previous = db.execute("SELECT reply FROM telegram_updates WHERE callback_id=?", (query_id,)).fetchone()
+        if not previous:
             return False
-        reply = json.loads(pending["reply"])
+        # Completed callbacks no longer store their action. A replay only needs an ACK.
+        if previous["reply"] is None:
+            return True
+        reply = json.loads(previous["reply"])
         gate = reply.get("_gate")
         return reply.get("chat_id") == actor and isinstance(gate, list) and gate[:1] == ["report"]
 
@@ -131,7 +133,7 @@ class TelegramBot:
         if query_id:
             with connection(self.path) as db:
                 active = self.active_button(db, actor, button_key, now)
-                defer = defer_report_ack is not None and self.report_callback(db, actor, query_id, active)
+                defer = defer_report_ack is not None and self.should_defer_ack(db, actor, query_id, active)
             ack = {"callback_query_id": query_id}
             if defer:
                 defer_report_ack(ack)
