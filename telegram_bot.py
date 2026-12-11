@@ -108,23 +108,24 @@ class TelegramBot:
         return db.execute("""SELECT spec FROM telegram_buttons WHERE ? = token AND actor=?
                              AND expires_at>? AND used=0""", (button_key, actor, now)).fetchone()
 
-    def process_update(self, update):
+    def process_update(self, update, *, defer_report_ack=False):
         uid = update_number(update)
         event = private_event(update) if uid is not None else None
         if not event:
             return
         actor, message_id, query_id, button_key, message = event
         now = self.clock()
+        report_ack = None
         if query_id:
             with connection(self.path) as db:
                 active = self.active_button(db, actor, button_key, now)
             ack = {"callback_query_id": query_id}
             if not active:
                 ack["text"] = "Кнопка уже использована или устарела. Откройте /start."
-            try:
-                self.api.call("answerCallbackQuery", ack)
-            except TelegramAPIError:
-                pass  # The callback may expire during a restart; the response still matters.
+            if defer_report_ack and active and json.loads(active["spec"])["action"] == "report":
+                report_ack = ack
+            else:
+                self.answer_callback(ack)
         with connection(self.path, write=True) as db:
             db.execute("DELETE FROM telegram_updates WHERE reply IS NULL AND received_at<?",
                        (now - UPDATE_RETENTION,))
@@ -150,6 +151,13 @@ class TelegramBot:
                 reply_id = uid
         if reply:
             self.deliver(reply_id, reply)
+        return report_ack
+
+    def answer_callback(self, ack):
+        try:
+            self.api.call("answerCallbackQuery", ack)
+        except TelegramAPIError:
+            pass  # The callback may expire during a restart; the response still matters.
 
     def deliver_pending(self):
         with connection(self.path) as db:

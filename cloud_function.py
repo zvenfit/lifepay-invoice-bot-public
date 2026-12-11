@@ -124,10 +124,11 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 invalidate_telegram_actions(telegram)
             bot = TelegramBot(Chat(billing), CheckpointedTelegram(api, before_telegram_effect), telegram, clock=clock)
             provider_answered = None
+            report_ack = None
             if operation == "telegram":
                 check_deadline()
                 try:
-                    bot.process_update(event)
+                    report_ack = bot.process_update(event, defer_report_ack=True)
                 except TelegramAPIError:
                     # Preserve the bot's decision about retrying this reply before releasing the lease.
                     checkpoint()
@@ -137,6 +138,9 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 provider_answered = billing.sync(stop_requested=lambda: time.monotonic() >= deadline)
             if needs_seed or operation == "timer" or (checking_approval and billing.approval_added):
                 checkpoint()
+        # A slow confirmation should not delay the report or keep its lease occupied.
+        if report_ack is not None:
+            bot.answer_callback(report_ack)
     if provider_answered is False:
         raise StateUnavailable("LIFE PAY не вернул корректных статусов")
     if checking_approval and config.approved_issue.is_expired(clock()):

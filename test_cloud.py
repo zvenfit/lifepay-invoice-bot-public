@@ -19,7 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
-from billing import AMOUNTS, DESCRIPTION
+from billing import AMOUNTS, DESCRIPTION, Billing
 from cloud_function import TIMER, classify, handler, run
 from cloud_state import StateBusy, StateUnavailable, YdbState, query_session_pool, restore_pair, snapshot_pair
 from database import connection
@@ -152,7 +152,31 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(acquire.call_args_list, [call(holder, initialize=False, deadline=38,
                                                       note_possible_commit=ANY)] * len(attempts))
         release.assert_called_once_with(holder, deadline=59)
-        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery", "editMessageText"])
+        self.assertEqual([method for method, _ in self.api.history], ["editMessageText", "answerCallbackQuery"])
+
+    def test_slow_callback_ack_does_not_delay_report_or_hold_lease(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        original_call = self.api.call
+        elapsed = 0
+        observed = []
+
+        def telegram_call(method, params):
+            nonlocal elapsed
+            observed.append((method, elapsed, self.state.holder is not None))
+            if method == "answerCallbackQuery":
+                self.assertEqual(params, {"callback_query_id": report["callback_query"]["id"]})
+                elapsed += 5
+                raise TelegramAPIError(None)
+            return original_call(method, params)
+
+        with patch.object(self.api, "call", side_effect=telegram_call), \
+                patch("cloud_function.time.monotonic", side_effect=lambda: elapsed):
+            self.assertTrue(self.invoke(report)["ok"])
+        self.assertEqual(observed, [("editMessageText", 0, True), ("answerCallbackQuery", 0, False)])
+        self.assertIn("Отчёт за месяц", self.api.last(OWNER)["text"])
+        self.assertEqual(self.provider.creations, [])
 
     def test_timed_lease_retries_busy_only_for_telegram_within_the_acquire_deadline(self):
         state = YdbState(None, Mock())
@@ -193,23 +217,22 @@ class CloudTest(unittest.TestCase):
             nonlocal elapsed
             elapsed += 18
 
-        original_call = self.api.call
+        monthly_report = Billing.monthly_report
 
-        def telegram_call(method, params):
+        def calculate_report(billing, month, page=0):
             nonlocal elapsed
-            if method == "answerCallbackQuery":
-                elapsed += 22
-            return original_call(method, params)
+            elapsed += 22
+            return monthly_report(billing, month, page)
 
         with patch.dict("os.environ", env, clear=True), patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
                 patch("cloud_function.TelegramAPI", return_value=self.api), \
                 patch.object(self.api, "prepare_route", create=True, side_effect=prepare_route), \
-                patch.object(self.api, "call", side_effect=telegram_call), \
+                patch.object(Billing, "monthly_report", calculate_report), \
                 patch("cloud_function.ydb_state", return_value=self.state), \
                 patch("cloud_function.LifePay", return_value=self.provider), self.assertLogs(level="ERROR"):
             with self.assertRaisesRegex(RuntimeError, "Облачный вызов не завершён"):
                 handler(report, None)
-        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+        self.assertEqual(self.api.history, [])
 
     def test_start_keeps_the_reply_when_the_checkpoint_crosses_the_deadline(self):
         self.invoke({"operation": "initialize"})
