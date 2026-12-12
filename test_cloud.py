@@ -298,6 +298,37 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(holders, [None])
         transport.assert_called_once_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
 
+    def test_expired_button_retry_preserves_start_hint_after_lost_ack(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        expired = self.telegram(OWNER, label="Отчёт за месяц")
+        self.now += BUTTON_TTL + 1
+        lease = self.state.lease
+
+        @contextmanager
+        def lost_release(**kwargs):
+            with lease(**kwargs) as held:
+                yield held
+            raise StateUnavailable("Release response lost")
+
+        with patch.object(self.api, "call", side_effect=TelegramNotSent()) as first, \
+                patch.object(self.state, "lease", lost_release), self.assertRaises(StateUnavailable):
+            self.invoke(expired)
+        ack = {"callback_query_id": expired["callback_query"]["id"],
+               "text": "Кнопка уже использована или устарела. Откройте /start."}
+        first.assert_called_once_with("answerCallbackQuery", ack)
+
+        retries = []
+
+        def record_retry(method, params):
+            retries.append((method, params, self.state.holder))
+
+        with patch.object(self.api, "call", side_effect=record_retry):
+            self.assertTrue(self.invoke(expired)["ok"])
+            self.assertTrue(self.invoke({**expired, "update_id": self.update_id + 1})["ok"])
+        self.assertEqual(retries, [("answerCallbackQuery", ack, None)] * 2)
+        self.assertEqual(self.provider.creations, [])
+
     def test_incomplete_edit_error_retries_report_without_sending_a_copy(self):
         self.invoke({"operation": "initialize"})
         self.invoke(self.telegram(OWNER))

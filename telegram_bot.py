@@ -18,6 +18,7 @@ from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 
 UPDATE_RETENTION = 2 * 86400  # Telegram queues unconfirmed updates for up to 24 hours.
 BUTTON_TTL = 30 * 86400
+STALE_BUTTON_HINT = "Кнопка уже использована или устарела. Откройте /start."
 FORM_TTL = 30 * 60
 PAGE_SIZE = 8
 PRICE_FORM_ACTIONS = ("price", "invoice_price")
@@ -82,6 +83,9 @@ class TelegramBot:
                     update_id INTEGER PRIMARY KEY, callback_id TEXT UNIQUE,
                     received_at REAL NOT NULL, reply TEXT
                 );
+                CREATE TABLE IF NOT EXISTS telegram_rejected_callbacks (
+                    update_id INTEGER PRIMARY KEY REFERENCES telegram_updates(update_id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS telegram_buttons (
                     token TEXT PRIMARY KEY, actor INTEGER NOT NULL, spec TEXT NOT NULL,
                     expires_at REAL NOT NULL, used INTEGER NOT NULL DEFAULT 0
@@ -109,19 +113,26 @@ class TelegramBot:
                              AND expires_at>? AND used=0""", (button_key, actor, now)).fetchone()
 
     @staticmethod
-    def should_defer_ack(db, actor, query_id, active):
+    def deferred_ack(db, actor, query_id, active):
+        ack = {"callback_query_id": query_id}
         if active:
-            return json.loads(active["spec"])["action"] == "report"
+            return ack if json.loads(active["spec"])["action"] == "report" else None
         # The button may expire while Telegram retries an already accepted report.
-        previous = db.execute("SELECT reply FROM telegram_updates WHERE callback_id=?", (query_id,)).fetchone()
+        previous = db.execute("""SELECT reply, rejected.update_id AS rejected_id FROM telegram_updates
+                                 LEFT JOIN telegram_rejected_callbacks AS rejected USING(update_id)
+                                 WHERE callback_id=?""", (query_id,)).fetchone()
         if not previous:
-            return False
-        # Completed callbacks no longer store their action. A replay only needs an ACK.
+            return None
+        # Both a delivered reply and a rejected click have an empty outbox.
         if previous["reply"] is None:
-            return True
+            if previous["rejected_id"] is not None:
+                ack["text"] = STALE_BUTTON_HINT
+            return ack
         reply = json.loads(previous["reply"])
         gate = reply.get("_gate")
-        return reply.get("chat_id") == actor and isinstance(gate, list) and gate[:1] == ["report"]
+        if reply.get("chat_id") == actor and isinstance(gate, list) and gate[:1] == ["report"]:
+            return ack
+        return None
 
     def process_update(self, update, *, defer_report_ack=None):
         uid = update_number(update)
@@ -131,15 +142,17 @@ class TelegramBot:
         actor, message_id, query_id, button_key, message = event
         now = self.clock()
         if query_id:
+            deferred = None
             with connection(self.path) as db:
                 active = self.active_button(db, actor, button_key, now)
-                defer = defer_report_ack is not None and self.should_defer_ack(db, actor, query_id, active)
-            ack = {"callback_query_id": query_id}
-            if defer:
-                defer_report_ack(ack)
+                if defer_report_ack is not None:
+                    deferred = self.deferred_ack(db, actor, query_id, active)
+            if deferred is not None:
+                defer_report_ack(deferred)
             else:
+                ack = {"callback_query_id": query_id}
                 if not active:
-                    ack["text"] = "Кнопка уже использована или устарела. Откройте /start."
+                    ack["text"] = STALE_BUTTON_HINT
                 self.answer_callback(ack)
         with connection(self.path, write=True) as db:
             db.execute("DELETE FROM telegram_updates WHERE reply IS NULL AND received_at<?",
@@ -163,6 +176,8 @@ class TelegramBot:
                 if spec and spec["action"] in ONE_SHOT:
                     db.execute("UPDATE telegram_buttons SET used=1 WHERE ? = token", (button_key,))
                 db.execute("INSERT INTO telegram_updates VALUES(?,?,?,?)", (uid, query_id, now, reply))
+                if query_id and row is None:
+                    db.execute("INSERT INTO telegram_rejected_callbacks (update_id) VALUES(?)", (uid,))
                 reply_id = uid
         if reply:
             self.deliver(reply_id, reply)
