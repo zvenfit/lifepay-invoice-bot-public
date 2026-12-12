@@ -55,6 +55,7 @@ jobs:
           VERSION_PROOF: ${{ inputs.version_proof }}
           YC_DEPLOY_SA_ID: ${{ secrets.YC_DEPLOY_SA_ID }}
           YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
+          YC_FUNCTION_ID: ${{ secrets.YC_FUNCTION_ID }}
           YC_RUNTIME_SA_ID: ${{ secrets.YC_RUNTIME_SA_ID }}
           YC_YDB_ENDPOINT: ${{ secrets.YC_YDB_ENDPOINT }}
           YC_YDB_DATABASE: ${{ secrets.YC_YDB_DATABASE }}

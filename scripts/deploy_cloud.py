@@ -15,9 +15,10 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid5
 
 FUNCTIONS = "https://serverless-functions.api.cloud.yandex.net/functions/v1"
+TRIGGERS = "https://serverless-triggers.api.cloud.yandex.net/triggers"
 OPERATIONS = "https://operation.api.cloud.yandex.net/operations"
 CREATE_VERSION_METADATA = "type.googleapis.com/yandex.cloud.serverless.functions.v1.CreateFunctionVersionMetadata"
 RUNTIME_SECRET_KEYS = ("ZVENFIT_CLOUD_CONFIG", "ZVENFIT_TELEGRAM_BOT_TOKEN",
@@ -140,18 +141,43 @@ def verify_private(function_id, token):
         page["pageToken"] = result["nextPageToken"]
 
 
-def release_functions(folder, name, token):
-    pattern = re.compile(re.escape(name) + r"(?:-([1-9][0-9]{0,19}))?")
-    page = {"folderId": folder, "pageSize": "100"}
-    while True:
-        result = request(f"{FUNCTIONS}/functions?" + urlencode(page), token=token, stage="Чтение списка функций")
-        for function in result.get("functions", []):
-            match = pattern.fullmatch(function["name"])
-            if match:
-                yield int(match[1] or "0"), function
-        if not result.get("nextPageToken"):
-            return
-        page["pageToken"] = result["nextPageToken"]
+def verify_target(folder, function_id, token):
+    if not re.fullmatch(r"[a-z0-9-]{1,50}", function_id):
+        raise DeploymentError("Укажите ID существующей функции в YC_FUNCTION_ID")
+    function = request(f"{FUNCTIONS}/functions/{function_id}", token=token, stage="Чтение функции")
+    if (function.get("id") != function_id or function.get("folderId") != folder
+            or function.get("status") != "ACTIVE"):
+        raise DeploymentError("Не подтверждена активная функция в указанном каталоге")
+    verify_private(function_id, token)
+
+
+def function_targets(value):
+    # v1 nests the timer action inside rule. v2 has an array of actions.
+    if isinstance(value, dict):
+        if "functionId" in value:
+            yield value
+        for child in value.values():
+            yield from function_targets(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from function_targets(child)
+
+
+def verify_pinned_triggers(folder, function_id, versions, token):
+    # Creating a version automatically moves $latest, even before our health check.
+    pinned = {tag for version in versions if version.get("status") == "ACTIVE"
+              for tag in version.get("tags", []) if tag.startswith("release-")}
+    for api in ("v1", "v2"):
+        page = {"folderId": folder, "pageSize": "100"}
+        while True:
+            result = request(f"{TRIGGERS}/{api}/triggers?" + urlencode(page), token=token,
+                             stage="Проверка тегов триггеров")
+            for target in function_targets(result.get("triggers", [])):
+                if target["functionId"] == function_id and target.get("functionTag") not in pinned:
+                    raise DeploymentError("Триггер не закреплён за доступным тегом выпуска")
+            if not result.get("nextPageToken"):
+                break
+            page["pageToken"] = result["nextPageToken"]
 
 
 def list_versions(function_id, token):
@@ -170,7 +196,7 @@ def version_by_tag(function_id, tag, token):
                    stage="Чтение версии по тегу")
 
 
-def version_creation_key(function_id, tag, token, deploy_account):
+def version_creation_key(function_id, tag, token, deploy_account, known_ids):
     resource = f"{FUNCTIONS}/functions/{function_id}"
     page = {"pageSize": "100"}
     latest = None
@@ -184,6 +210,11 @@ def version_creation_key(function_id, tag, token, deploy_account):
                 continue
             if operation.get("createdBy") != deploy_account:
                 raise DeploymentError("В истории функции обнаружена операция создания версии с другим инициатором")
+            # A completed release on this same function is normal. The operation
+            # list may omit the response body, but metadata carries the version ID.
+            if (operation.get("done") is True and "error" not in operation
+                    and operation["metadata"].get("functionVersionId") in known_ids):
+                continue
             error = operation.get("error")
             if (operation.get("done") is not True or "response" in operation or not isinstance(error, dict)
                     or type(error.get("code")) is not int or error["code"] <= 0):
@@ -213,57 +244,43 @@ def version_creation_key(function_id, tag, token, deploy_account):
     return uuid5(NAMESPACE_URL, identity)
 
 
-def select_candidate(folder, name, description, environment, token, *, expected_reference=None):
-    unused_suffix = 0
-    incomplete = None
-    pending = False
-    for suffix, function in sorted(release_functions(folder, name, token), key=lambda item: item[0]):
-        if suffix == unused_suffix:
-            unused_suffix += 1
-        reference = (function.get("labels") or {}).get("release-ref", "")
-        if expected_reference is not None and reference != expected_reference:
+def select_candidate(function_id, description, environment, versions, token, expected_reference=None):
+    # The release tag must survive a lost create response. Only non-secret inputs
+    # and the IDs of earlier builds of the same package enter its derivation.
+    previous = []
+    matches = []
+    for version in versions:
+        if version.get("description") != description:
             continue
-        status = function.get("status")
-        pending = pending or status == "CREATING"
-        if status != "ACTIVE":
+        previous.append(version["id"])
+        settings = version.get("environment") or {}
+        ref = settings.get("ZVENFIT_RELEASE_REF", "")
+        if expected_reference is not None and ref != expected_reference:
             continue
-        if function.get("description") != description:
-            raise DeploymentError("Имя выпуска уже занято функцией с другими параметрами")
+        if settings == {**environment, "ZVENFIT_RELEASE_REF": ref}:
+            matches.append((version["id"], ref))
+    if len(matches) > 1:
+        raise DeploymentError("Найдено несколько версий. Укажите исходный version-proof")
+    if matches:
+        version_id, reference = matches[0]
         if not isinstance(reference, str) or not re.fullmatch(r"[0-9a-f]{32}", reference):
-            continue
-        function_id = function["id"]
-        verify_private(function_id, token)
-        tag = f"release-{reference}"
-        expected_environment = {**environment, "ZVENFIT_RELEASE_REF": reference}
-        version = version_by_tag(function_id, tag, token)
-        if version is None:
-            versions = list(list_versions(function_id, token))
-            # The version can appear in the list before its release tag is visible.
-            candidate_ids = [
-                item.get("id") for item in versions
-                if tag in (item.get("tags") or ()) or
-                (item.get("description") == description and item.get("environment") == expected_environment)
-            ]
-            if not candidate_ids:
-                if not versions and incomplete is None:
-                    incomplete = (function["name"], function_id, None, reference)
-                pending = pending or any(item.get("status") == "CREATING" for item in versions)
-                continue
-            version = version_by_tag(function_id, tag, token)
-            if version is None or not version.get("id") or candidate_ids != [version["id"]]:
-                raise DeploymentError("Список версий и поиск по тегу расходятся. Повторите проверку позже")
-        if version.get("description") != description or version.get("functionId") != function_id:
-            raise DeploymentError("Параметры опубликованной версии не совпали")
-        if version.get("environment") != expected_environment:
-            continue
-        if version.get("status") == "ACTIVE":
-            return function["name"], function_id, version, reference
-        pending = pending or version.get("status") == "CREATING"
-    if pending:
-        raise DeploymentError("Кандидат ещё создаётся. Повторите запуск после завершения операции")
-    if incomplete is not None:
-        return incomplete
-    return (f"{name}-{unused_suffix}" if unused_suffix else name), None, None, None
+            raise DeploymentError("Не удалось подтвердить метку версии")
+    else:
+        version_id = None
+        identity = f"{FUNCTIONS}/functions/{function_id}/{description}/{','.join(sorted(previous))}"
+        reference = expected_reference or uuid5(NAMESPACE_URL, identity).hex
+    tag = f"release-{reference}"
+    existing = version_by_tag(function_id, tag, token)
+    if version_id is not None and (not existing or existing.get("id") != version_id):
+        raise DeploymentError("Список версий и поиск по тегу расходятся. Повторите проверку позже")
+    if existing is None:
+        if expected_reference:
+            raise DeploymentError("Версия из согласованного version-proof недоступна для проверки")
+        if any(tag in item.get("tags", []) for item in versions):
+            raise DeploymentError("Тег выпуска уже занят. Повторите проверку позже")
+        if any(item.get("status") == "CREATING" for item in versions):
+            raise DeploymentError("Версия ещё создаётся. Повторите запуск после завершения операции")
+    return reference, existing
 
 
 def publish(sha, package, token, *, initialize, issuance_mode="paused", version_proof=""):
@@ -274,6 +291,7 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
     if version_proof and not re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", version_proof):
         raise DeploymentError("Укажите полный version-proof из согласованного запуска")
     folder = os.environ["YC_FOLDER_ID"].strip()
+    function_id = os.environ.get("YC_FUNCTION_ID", "").strip()
     deploy_account = os.environ["YC_DEPLOY_SA_ID"].strip()
     runtime_account = os.environ["YC_RUNTIME_SA_ID"].strip()
     endpoint = os.environ["YC_YDB_ENDPOINT"].strip()
@@ -298,50 +316,36 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
         except ValueError:
             raise DeploymentError("Укажите один IPv4-адрес в ZVENFIT_TELEGRAM_API_FALLBACK_IPV4") from None
     package_digest = sha256(package).hexdigest()
-    # Runtime credentials must not affect resource names or descriptions.
+    # Keep runtime credentials out of release tags and descriptions.
     config_digest = sha256(json.dumps(version, sort_keys=True).encode()).hexdigest()
-    name = f"zvenfit-invoice-{sha[:12]}-{config_digest[:12]}"
     description = f"Git {sha}, ZIP {package_digest}, configuration {config_digest}"
-    new_reference = uuid4().hex
-    environment = {**version["environment"], **secrets, "ZVENFIT_RELEASE_REF": new_reference}
+    environment = {**version["environment"], **secrets}
+    verify_target(folder, function_id, token)
+    versions = list(list_versions(function_id, token))
+    reference, existing = select_candidate(function_id, description, environment, versions, token,
+                                          version_proof.partition(".")[0] or None)
+    tag = f"release-{reference}"
+    environment["ZVENFIT_RELEASE_REF"] = reference
     if sum(len(key.encode()) + len(value.encode()) for key, value in environment.items()) > 4096:
         raise DeploymentError("Размер переменных окружения функции превышает 4 КиБ")
 
-    expected_reference = version_proof.partition(".")[0] or None
-    name, function_id, existing, saved_reference = select_candidate(
-        folder, name, description, environment, token, expected_reference=expected_reference)
-    if version_proof and existing is None:
-        raise DeploymentError("Версия из согласованного version-proof недоступна для проверки")
-    reference = saved_reference or new_reference
-    tag = f"release-{reference}"
-    environment["ZVENFIT_RELEASE_REF"] = reference
-    if function_id is None:
-        stage = "Создание функции"
-        function = operation_result(request(f"{FUNCTIONS}/functions", token=token, stage=stage, payload={
-            "folderId": folder, "name": name, "description": description,
-            "labels": {"release-ref": reference},
-        }), token, stage)
-        function_id = function["id"]
-        verify_private(function_id, token)
     if existing is None:
-        if next(list_versions(function_id, token), None) is not None:
-            raise DeploymentError("После сверки обнаружилась версия функции. Повторите проверку позже")
-        # A retry of an interrupted run must resolve the same version creation, even before it appears in lists.
+        verify_pinned_triggers(folder, function_id, versions, token)
+        version_key = version_creation_key(function_id, tag, token, deploy_account, {v["id"] for v in versions})
         stage = "Создание версии"
-        version_key = version_creation_key(function_id, tag, token, deploy_account)
         created = operation_result(request(f"{FUNCTIONS}/versions", token=token, stage=stage,
                                            idempotency_key=version_key, payload={
             **version, "tag": [tag], "environment": environment, "functionId": function_id, "description": description,
             "content": b64encode(package).decode("ascii"),
         }), token, stage)
         existing = version_by_tag(function_id, tag, token)
-        if (existing is None or existing.get("id") != created.get("id") or existing.get("status") != "ACTIVE"
-                or existing.get("environment") != environment):
-            raise DeploymentError("Созданная версия ещё не подтверждена по тегу с ожидаемыми настройками")
+        if existing is None or existing.get("id") != created.get("id"):
+            raise DeploymentError("Созданная версия ещё не подтверждена по тегу")
     version_id = existing.get("id")
-    if (not isinstance(version_id, str) or not version_id
-            or existing.get("description") != description or existing.get("functionId") != function_id):
-        raise DeploymentError("Параметры опубликованной версии не совпали")
+    if (not isinstance(version_id, str) or not version_id or existing.get("status") != "ACTIVE"
+            or existing.get("description") != description or existing.get("functionId") != function_id
+            or existing.get("environment") != environment):
+        raise DeploymentError("Версия не подтверждена по тегу с ожидаемыми настройками")
 
     fingerprint = sha256(f"{reference}:{version_id}".encode()).hexdigest()
     selected_proof = f"{reference}.{fingerprint}"
