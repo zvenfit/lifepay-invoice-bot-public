@@ -312,6 +312,7 @@ function viewRoute(action, params, screen) {
   if (['orders','report','pick_month','pick_year'].includes(action)) {
     const current = {};
     for (const k of ['month','year','first','page','legend','scope']) if (params[k] !== undefined && (k !== 'page' || params[k] > 0)) current[k] = params[k];
+    if (screen.report_month) current.month = screen.report_month;
     if (screen.order_list) {
       if (screen.list_page > 0) current.page = screen.list_page;
       else delete current.page;

@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from billing import Denied, rubles
-from chat import CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, button, field, screen
+from chat import CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, button, field, screen
 from database import connection
 from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 
@@ -63,6 +63,21 @@ def private_event(update):
             return None
         return actor, message_id, query_id, button_key, None
     return actor, None, None, None, message.get("text")
+
+
+def legacy_report_menu(update, button_key):
+    # Older home and calendar buttons both stored just a month. Only the
+    # original keyboard can distinguish the home shortcut from a chosen month.
+    message = update["callback_query"]["message"]
+    keyboard = mapping(message.get("reply_markup")).get("inline_keyboard")
+    if not isinstance(keyboard, list):
+        return False
+    for row in keyboard:
+        if isinstance(row, list):
+            for option in row:
+                if mapping(option).get("callback_data") == button_key:
+                    return option.get("text") == REPORT_LABEL
+    return False
 
 
 class TelegramBot:
@@ -166,10 +181,15 @@ class TelegramBot:
             else:
                 row = self.active_button(db, actor, button_key, now) if query_id else None
                 spec = json.loads(row["spec"]) if row else None
+                if (spec and spec["action"] == "report" and spec["params"].keys() == {"month"}
+                        and legacy_report_menu(update, button_key)):
+                    spec["params"] = {}
                 reply = None
                 if spec or not query_id:
                     result = self.dispatch(db, actor, message, spec, button_key, now)
                     if result:
+                        if message_id is not None:
+                            self.supersede_reports(db, actor, message_id)
                         if price_buttons(result["buttons"]):
                             self.save_form(db, actor, {"action": "choose_amount", "order_id": result["order"]["id"]}, now)
                         reply = json.dumps(self.render(db, actor, message_id, result, now))
@@ -181,6 +201,18 @@ class TelegramBot:
                 reply_id = uid
         if reply:
             self.deliver(reply_id, reply)
+
+    @staticmethod
+    def supersede_reports(db, actor, message_id):
+        # A newer screen takes over this message. Keep the old update for deduplication.
+        pending = db.execute("""SELECT update_id,reply FROM telegram_updates
+                                WHERE callback_id IS NOT NULL AND reply IS NOT NULL""").fetchall()
+        for uid, reply in pending:
+            payload = json.loads(reply)
+            gate = payload.get("_gate")
+            if (payload["chat_id"] == actor and payload["message_id"] == message_id
+                    and gate and gate[0] == "report"):
+                db.execute("UPDATE telegram_updates SET reply=NULL WHERE update_id=?", (uid,))
 
     def answer_callback(self, ack):
         try:
@@ -203,6 +235,7 @@ class TelegramBot:
         offer_link = payload.pop("_offer_link", False)
         actor = payload["chat_id"]
         allow_confirmation = False
+        report = None
         try:
             if needs_admin and actor != self.chat.b.staff.admin:
                 raise Denied("Сверка недоступна")
@@ -210,12 +243,22 @@ class TelegramBot:
                 scope, params = gate
                 if offer_link or scope == "copy":
                     allow_confirmation = self.refresh_payment_card(payload, actor, params)
+                elif scope == "report":
+                    report = self.screen_for(actor, scope, params, None)
                 else:
                     self.call_chat(actor, scope, params)
         except (Denied, ValueError):
             payload["text"] = "Действие сейчас недоступно. Откройте /start."
             payload["reply_markup"] = {"inline_keyboard": []}
         with connection(self.path, write=True) as db:
+            # Keep identical keyboards stable across ambiguous edits. A changed
+            # report may also need different page buttons, so persist both together.
+            if report is not None and self.message_text(report) != payload["text"]:
+                refreshed = self.render(db, actor, message_id, report, self.clock())
+                reply = json.dumps(refreshed)
+                db.execute("UPDATE telegram_updates SET reply=? WHERE update_id=?", (reply, uid))
+                payload["text"] = refreshed["text"]
+                payload["reply_markup"] = refreshed["reply_markup"]
             presented = self.buttons_for_delivery(db, actor, payload, allow_confirmation=allow_confirmation)
         delivered = False
         try:
@@ -485,6 +528,8 @@ class TelegramBot:
             if result["buttons"] and result["buttons"][-1]["action"] == "orders":
                 result["buttons"][-1] = [result["buttons"][-1], MENU]
         elif action in ("report", "pick_month", "pick_year", "issuer_access", "set_issuer", "orders"):
+            if action == "report" and "report_month" in result:
+                params = {**params, "month": result["report_month"]}
             result["_gate"] = ["issuer_access" if action == "set_issuer" else action, params]
         if action in ("issuer_access", "set_issuer"):
             self.access_list(result, page)

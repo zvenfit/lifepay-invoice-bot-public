@@ -155,6 +155,104 @@ class CloudTest(unittest.TestCase):
         release.assert_called_once_with(holder, deadline=59)
         self.assertEqual([method for method, _ in self.api.history], ["editMessageText", "answerCallbackQuery"])
 
+    def test_home_report_uses_moscow_month_at_click_and_pins_explicit_selection(self):
+        self.now = datetime(2026, 12, 31, 20, 59, tzinfo=timezone.utc).timestamp()
+        self.invoke({"operation": "initialize"})
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor))
+        self.now += 120  # 00:01 in Moscow, still December in UTC.
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor, label="Отчёт за месяц"))
+            self.assertIn("Январь 2027", self.api.last(actor)["text"])
+            for label in ("Выбрать другой месяц", "Изменить год", "2026", "Декабрь", "Обновить"):
+                self.invoke(self.telegram(actor, label=label))
+            self.assertIn("Декабрь 2026", self.api.last(actor)["text"])
+
+    def test_legacy_report_shortcut_and_calendar_use_their_own_keyboards(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        menu = self.telegram(OWNER, label="Отчёт за месяц")
+        menu["callback_query"]["message"]["reply_markup"] = self.api.last(OWNER)["reply_markup"]
+        # Older home buttons stored the same month parameter as calendar buttons.
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            restore_pair(root, self.state.data)
+            with connection(root / "telegram.sqlite3", write=True) as db:
+                token = menu["callback_query"]["data"]
+                spec = json.loads(db.execute("SELECT spec FROM telegram_buttons WHERE token=?", (token,)).fetchone()[0])
+                spec["params"] = {"month": "2026-11"}
+                db.execute("UPDATE telegram_buttons SET spec=? WHERE token=?", (json.dumps(spec), token))
+            self.state.data = snapshot_pair(root)
+        self.now += 4 * 86400
+        self.invoke(menu)
+        self.assertIn("Декабрь 2026", self.api.last(OWNER)["text"])
+        self.invoke(self.telegram(OWNER, label="Выбрать другой месяц"))
+        november = self.telegram(OWNER, label="Ноябрь")
+        november["callback_query"]["message"]["reply_markup"] = self.api.last(OWNER)["reply_markup"]
+        self.invoke(november)
+        self.assertIn("Ноябрь 2026", self.api.last(OWNER)["text"])
+
+    def test_pending_report_rechecks_payment_and_keeps_original_month(self):
+        self.now = datetime(2026, 11, 30, 20, 58, tzinfo=timezone.utc).timestamp()
+        self.invoke(self.invoice_confirmation())
+        self.settings["issuance_paused"] = True
+        self.invoke(self.telegram(MANAGER))
+        report = self.telegram(MANAGER, label="Отчёт за месяц")
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(report)
+        self.assertIn("— 0 ₽", self.api.last(MANAGER)["text"])
+        self.provider.paid.add("1")
+        self.now += 60
+        self.invoke({"messages": [{"event_metadata": {"event_type": TIMER}}]})
+        self.now += 120
+        self.invoke(report)
+        self.assertIn("Ноябрь 2026 · Оплачено по ссылкам тренера — 875 ₽", self.api.last(MANAGER)["text"])
+        self.invoke(self.telegram(MANAGER, label="Обновить"))
+        self.assertIn("Ноябрь 2026", self.api.last(MANAGER)["text"])
+        self.assertEqual(len(self.provider.creations), 1)
+
+    def test_lost_report_response_cannot_overwrite_refresh_or_month_change(self):
+        self.invoke(self.invoice_confirmation())
+        self.settings["issuance_paused"] = True
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor))
+        pending = []
+        for actor in (OWNER, MANAGER):
+            report = self.telegram(actor, label="Отчёт за месяц")
+            self.api.failure = TelegramAPIError(None)  # Edit visible, response lost.
+            with self.assertRaises(TelegramAPIError):
+                self.invoke(report)
+            pending.append(report)
+        self.provider.paid.add("1")
+        self.now += 60
+        self.invoke({"messages": [{"event_metadata": {"event_type": TIMER}}]})
+        self.invoke(self.telegram(OWNER, label="Обновить"))
+        self.assertIn("— 875 ₽", self.api.last(OWNER)["text"])
+        for label in ("Выбрать другой месяц", "Октябрь"):
+            self.invoke(self.telegram(MANAGER, label=label))
+        self.assertIn("Октябрь 2026", self.api.last(MANAGER)["text"])
+        self.api.history.clear()
+        for report in pending:
+            self.invoke(report)
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"] * 2)
+
+    def test_report_retry_is_independent_of_other_chats_and_messages(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        self.invoke(self.telegram(MANAGER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        other = self.telegram(OWNER, label="Отчёт за месяц")
+        other["callback_query"]["message"]["message_id"] += 1
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(report)
+        self.invoke(self.telegram(MANAGER, label="Отчёт за месяц"))
+        self.invoke(other)
+        self.api.history.clear()
+        self.invoke(report)
+        self.assertEqual(self.api.last(OWNER)["message_id"], report["callback_query"]["message"]["message_id"])
+
     def test_slow_callback_ack_does_not_delay_report_or_hold_lease(self):
         self.invoke({"operation": "initialize"})
         self.invoke(self.telegram(OWNER))
