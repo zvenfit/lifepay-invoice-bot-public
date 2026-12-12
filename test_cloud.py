@@ -19,7 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
-from billing import AMOUNTS, DESCRIPTION
+from billing import AMOUNTS, DESCRIPTION, Billing
 from cloud_function import TIMER, classify, handler, run
 from cloud_state import StateBusy, StateUnavailable, YdbState, query_session_pool, restore_pair, snapshot_pair
 from database import connection
@@ -27,7 +27,8 @@ from ops import backup
 from scripts.cloud_package import MODULES, package, prepare_import, verify_version
 from scripts.deploy_cloud import (CREATE_VERSION_METADATA, DeploymentError, FUNCTIONS, exchange, publish, request,
                                   select_candidate, version_creation_key)
-from telegram_transport import TelegramAPIError, TelegramNotSent
+from telegram_bot import BUTTON_TTL
+from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
 
 
@@ -152,7 +153,335 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(acquire.call_args_list, [call(holder, initialize=False, deadline=38,
                                                       note_possible_commit=ANY)] * len(attempts))
         release.assert_called_once_with(holder, deadline=59)
-        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery", "editMessageText"])
+        self.assertEqual([method for method, _ in self.api.history], ["editMessageText", "answerCallbackQuery"])
+
+    def test_home_report_uses_moscow_month_at_click_and_pins_explicit_selection(self):
+        self.now = datetime(2026, 12, 31, 20, 59, tzinfo=timezone.utc).timestamp()
+        self.invoke({"operation": "initialize"})
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor))
+        self.now += 120  # 00:01 in Moscow, still December in UTC.
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor, label="Отчёт за месяц"))
+            self.assertIn("Январь 2027", self.api.last(actor)["text"])
+            for label in ("Выбрать другой месяц", "Изменить год", "2026", "Декабрь", "Обновить"):
+                self.invoke(self.telegram(actor, label=label))
+            self.assertIn("Декабрь 2026", self.api.last(actor)["text"])
+
+    def test_legacy_report_shortcut_and_calendar_use_their_own_keyboards(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        menu = self.telegram(OWNER, label="Отчёт за месяц")
+        menu["callback_query"]["message"]["reply_markup"] = self.api.last(OWNER)["reply_markup"]
+        # Older home buttons stored the same month parameter as calendar buttons.
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            restore_pair(root, self.state.data)
+            with connection(root / "telegram.sqlite3", write=True) as db:
+                token = menu["callback_query"]["data"]
+                spec = json.loads(db.execute("SELECT spec FROM telegram_buttons WHERE token=?", (token,)).fetchone()[0])
+                spec["params"] = {"month": "2026-11"}
+                db.execute("UPDATE telegram_buttons SET spec=? WHERE token=?", (json.dumps(spec), token))
+            self.state.data = snapshot_pair(root)
+        self.now += 4 * 86400
+        self.invoke(menu)
+        self.assertIn("Декабрь 2026", self.api.last(OWNER)["text"])
+        self.invoke(self.telegram(OWNER, label="Выбрать другой месяц"))
+        november = self.telegram(OWNER, label="Ноябрь")
+        november["callback_query"]["message"]["reply_markup"] = self.api.last(OWNER)["reply_markup"]
+        self.invoke(november)
+        self.assertIn("Ноябрь 2026", self.api.last(OWNER)["text"])
+
+    def test_pending_report_rechecks_payment_and_keeps_original_month(self):
+        self.now = datetime(2026, 11, 30, 20, 58, tzinfo=timezone.utc).timestamp()
+        self.invoke(self.invoice_confirmation())
+        self.settings["issuance_paused"] = True
+        self.invoke(self.telegram(MANAGER))
+        report = self.telegram(MANAGER, label="Отчёт за месяц")
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(report)
+        self.assertIn("— 0 ₽", self.api.last(MANAGER)["text"])
+        self.provider.paid.add("1")
+        self.now += 60
+        self.invoke({"messages": [{"event_metadata": {"event_type": TIMER}}]})
+        self.now += 120
+        self.invoke(report)
+        self.assertIn("Ноябрь 2026 · Оплачено по ссылкам тренера — 875 ₽", self.api.last(MANAGER)["text"])
+        self.invoke(self.telegram(MANAGER, label="Обновить"))
+        self.assertIn("Ноябрь 2026", self.api.last(MANAGER)["text"])
+        self.assertEqual(len(self.provider.creations), 1)
+
+    def test_lost_report_response_cannot_overwrite_refresh_or_month_change(self):
+        self.invoke(self.invoice_confirmation())
+        self.settings["issuance_paused"] = True
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor))
+        pending = []
+        for actor in (OWNER, MANAGER):
+            report = self.telegram(actor, label="Отчёт за месяц")
+            self.api.failure = TelegramAPIError(None)  # Edit visible, response lost.
+            with self.assertRaises(TelegramAPIError):
+                self.invoke(report)
+            pending.append(report)
+        self.provider.paid.add("1")
+        self.now += 60
+        self.invoke({"messages": [{"event_metadata": {"event_type": TIMER}}]})
+        self.invoke(self.telegram(OWNER, label="Обновить"))
+        self.assertIn("— 875 ₽", self.api.last(OWNER)["text"])
+        for label in ("Выбрать другой месяц", "Октябрь"):
+            self.invoke(self.telegram(MANAGER, label=label))
+        self.assertIn("Октябрь 2026", self.api.last(MANAGER)["text"])
+        self.api.history.clear()
+        for report in pending:
+            self.invoke(report)
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"] * 2)
+
+    def test_report_retry_is_independent_of_other_chats_and_messages(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        self.invoke(self.telegram(MANAGER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        other = self.telegram(OWNER, label="Отчёт за месяц")
+        other["callback_query"]["message"]["message_id"] += 1
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(report)
+        self.invoke(self.telegram(MANAGER, label="Отчёт за месяц"))
+        self.invoke(other)
+        self.api.history.clear()
+        self.invoke(report)
+        self.assertEqual(self.api.last(OWNER)["message_id"], report["callback_query"]["message"]["message_id"])
+
+    def test_slow_callback_ack_does_not_delay_report_or_hold_lease(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        original_call = self.api.call
+        elapsed = 0
+        observed = []
+
+        def telegram_call(method, params):
+            nonlocal elapsed
+            observed.append((method, elapsed, self.state.holder is not None))
+            if method == "answerCallbackQuery":
+                elapsed += 5
+                raise TelegramAPIError(None)
+            return original_call(method, params)
+
+        with patch.object(self.api, "call", side_effect=telegram_call) as transport, \
+                patch("cloud_function.time.monotonic", side_effect=lambda: elapsed):
+            self.assertTrue(self.invoke(report)["ok"])
+        transport.assert_called_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
+        self.assertEqual(observed, [("editMessageText", 0, True), ("answerCallbackQuery", 0, False)])
+        self.assertIn("Отчёт за месяц", self.api.last(OWNER)["text"])
+        self.assertEqual(self.provider.creations, [])
+
+    def test_report_ack_is_attempted_after_failure_outside_the_lease(self):
+        self.invoke({"operation": "initialize"})
+        send, save, lease = self.api.call, self.state.save, self.state.lease
+        for stage in ("delivery", "checkpoint", "release"):
+            with self.subTest(stage=stage):
+                self.invoke(self.telegram(OWNER))
+                report = self.telegram(OWNER, label="Отчёт за месяц")
+                primary_error = TelegramAPIError(503) if stage == "delivery" else StateUnavailable(stage)
+                calls = []
+
+                def telegram_call(method, params):
+                    calls.append((method, self.state.holder is not None))
+                    if method == "answerCallbackQuery":
+                        raise TelegramAPIError(400)
+                    result = send(method, params)
+                    if stage == "delivery":
+                        raise primary_error  # Telegram may have delivered the edit before the reply was lost.
+                    return result
+
+                def save_state(*args, **kwargs):
+                    if stage == "checkpoint" and calls:
+                        raise primary_error
+                    return save(*args, **kwargs)
+
+                @contextmanager
+                def release_state(**kwargs):
+                    with lease(**kwargs) as held:
+                        yield held
+                    if stage == "release":
+                        raise primary_error
+
+                with patch.object(self.api, "call", side_effect=telegram_call) as transport, \
+                        patch.object(self.state, "save", side_effect=save_state), \
+                        patch.object(self.state, "lease", release_state), self.assertRaises(type(primary_error)) as failed:
+                    self.invoke(report)
+                self.assertIs(failed.exception, primary_error)
+                transport.assert_called_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
+                self.assertEqual(calls, [("editMessageText", True), ("answerCallbackQuery", False)])
+
+    def test_malformed_callback_response_preserves_report_result(self):
+        self.invoke({"operation": "initialize"})
+        send = self.api.call
+
+        def telegram_call(method, params):
+            if method == "answerCallbackQuery":
+                # urllib can raise ValueError while parsing a malformed redirect.
+                raise ValueError("private response details")
+            return send(method, params)
+
+        for failure in (None, TelegramAPIError(503)):
+            with self.subTest(failure=failure):
+                self.invoke(self.telegram(OWNER))
+                report = self.telegram(OWNER, label="Отчёт за месяц")
+                self.api.failure = failure
+                with patch.object(self.api, "call", side_effect=telegram_call), self.assertLogs(level="WARNING") as logs:
+                    if failure is None:
+                        self.assertTrue(self.invoke(report)["ok"])
+                    else:
+                        with self.assertRaises(TelegramAPIError) as failed:
+                            self.invoke(report)
+                        self.assertIs(failed.exception, failure)
+                self.assertIn("ValueError", logs.output[0])
+                self.assertNotIn("private response details", logs.output[0])
+
+    def test_pending_report_survives_button_expiry_and_malformed_ack(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        new_click = self.telegram(OWNER, label="Отчёт за месяц")
+        self.now += BUTTON_TTL - 30
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(report)
+        original = self.api.last(OWNER)
+        self.now += 60
+        self.api.history.clear()
+        self.invoke(new_click)
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+        self.assertIn("устарела", self.api.history[0][1]["text"])
+
+        calls = []
+        send = self.api.call
+
+        def malformed_ack(method, params):
+            calls.append((method, self.state.holder is not None))
+            if method == "answerCallbackQuery":
+                raise ValueError("Invalid IPv6 URL")
+            return send(method, params)
+
+        with patch.object(self.api, "call", side_effect=malformed_ack) as transport, self.assertLogs(level="WARNING"):
+            self.assertTrue(self.invoke(report)["ok"])
+        self.assertEqual(calls, [("editMessageText", True), ("answerCallbackQuery", False)])
+        transport.assert_called_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
+        self.assertEqual(self.api.last(OWNER), original)
+        self.invoke(report)
+        self.assertEqual(sum(method == "editMessageText" for method, _ in self.api.history), 1)
+
+    def test_delivered_report_retry_after_expiry_only_acknowledges_outside_lease(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        fresh_click = self.telegram(OWNER, label="Отчёт за месяц")
+        self.now += BUTTON_TTL - 30
+        self.invoke(report)
+        self.now += 60
+        self.invoke(fresh_click)
+        self.assertIn("устарела", self.api.history[-1][1]["text"])
+
+        holders = []
+
+        def malformed_ack(method, params):
+            holders.append(self.state.holder)
+            raise ValueError("Invalid IPv6 URL")
+
+        with patch.object(self.api, "call", side_effect=malformed_ack) as transport, self.assertLogs(level="WARNING"):
+            self.assertTrue(self.invoke(report)["ok"])
+        self.assertEqual(holders, [None])
+        transport.assert_called_once_with("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})
+
+    def test_expired_button_retry_preserves_start_hint_after_lost_ack(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        expired = self.telegram(OWNER, label="Отчёт за месяц")
+        self.now += BUTTON_TTL + 1
+        lease = self.state.lease
+
+        @contextmanager
+        def lost_release(**kwargs):
+            with lease(**kwargs) as held:
+                yield held
+            raise StateUnavailable("Release response lost")
+
+        with patch.object(self.api, "call", side_effect=TelegramNotSent()) as first, \
+                patch.object(self.state, "lease", lost_release), self.assertRaises(StateUnavailable):
+            self.invoke(expired)
+        ack = {"callback_query_id": expired["callback_query"]["id"],
+               "text": "Кнопка уже использована или устарела. Откройте /start."}
+        first.assert_called_once_with("answerCallbackQuery", ack)
+
+        retries = []
+
+        def record_retry(method, params):
+            retries.append((method, params, self.state.holder))
+
+        with patch.object(self.api, "call", side_effect=record_retry):
+            self.assertTrue(self.invoke(expired)["ok"])
+            self.assertTrue(self.invoke({**expired, "update_id": self.update_id + 1})["ok"])
+        self.assertEqual(retries, [("answerCallbackQuery", ack, None)] * 2)
+        self.assertEqual(self.provider.creations, [])
+
+    def test_incomplete_edit_error_retries_report_without_sending_a_copy(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        self.api.history.clear()
+        self.api.failure = TelegramAPIError(None)  # The edit may already be visible.
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(report)
+        original = self.api.last(OWNER)
+        api = TelegramAPI("54321:fixture")
+        send = self.api.call
+
+        def retry(method, params):
+            if method == "editMessageText":
+                self.assertEqual(params, original)
+                return api.call(method, params)
+            return send(method, params)
+
+        def bad_request(body):
+            return HTTPError("https://example.invalid", 400, "Bad Request", {}, body)
+
+        stalled = BytesIO()
+        stalled.read = Mock(side_effect=SocketTimeout())
+        unchanged = BytesIO(b'{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}')
+        with patch.object(self.api, "call", side_effect=retry) as calls, \
+                patch.object(api._opener, "open", side_effect=[bad_request(stalled), bad_request(unchanged)]):
+            with self.assertRaises(TelegramAPIError) as failed:
+                self.invoke(report)
+            self.assertTrue(failed.exception.retryable)
+            self.assertTrue(self.invoke(report)["ok"])
+            self.assertTrue(self.invoke(report)["ok"])
+        methods = [args[0] for args, _ in calls.call_args_list]
+        self.assertEqual(methods.count("editMessageText"), 2)
+        self.assertNotIn("sendMessage", methods)
+
+    def test_report_ack_is_skipped_when_release_reaches_telegram_deadline(self):
+        self.invoke({"operation": "initialize"})
+        self.invoke(self.telegram(OWNER))
+        report = self.telegram(OWNER, label="Отчёт за месяц")
+        self.api.history.clear()
+        elapsed = 34
+        lease = self.state.lease
+
+        @contextmanager
+        def delayed_release(**kwargs):
+            nonlocal elapsed
+            with lease(**kwargs) as held:
+                yield held
+            elapsed = 50
+
+        with patch.object(self.state, "lease", delayed_release), \
+                patch("cloud_function.time.monotonic", side_effect=lambda: elapsed):
+            self.assertTrue(run(report, "telegram", self.state, self.settings, self.api, self.provider,
+                                login=self.login, clock=lambda: self.now, deadline=38)["ok"])
+        self.assertEqual([method for method, _ in self.api.history], ["editMessageText"])
 
     def test_timed_lease_retries_busy_only_for_telegram_within_the_acquire_deadline(self):
         state = YdbState(None, Mock())
@@ -193,23 +522,24 @@ class CloudTest(unittest.TestCase):
             nonlocal elapsed
             elapsed += 18
 
-        original_call = self.api.call
+        monthly_report = Billing.monthly_report
+        report_delay = 22
 
-        def telegram_call(method, params):
-            nonlocal elapsed
-            if method == "answerCallbackQuery":
-                elapsed += 22
-            return original_call(method, params)
+        def calculate_report(billing, month, page=0):
+            nonlocal elapsed, report_delay
+            elapsed += report_delay
+            report_delay = 0
+            return monthly_report(billing, month, page)
 
         with patch.dict("os.environ", env, clear=True), patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
                 patch("cloud_function.TelegramAPI", return_value=self.api), \
                 patch.object(self.api, "prepare_route", create=True, side_effect=prepare_route), \
-                patch.object(self.api, "call", side_effect=telegram_call), \
+                patch.object(Billing, "monthly_report", calculate_report), \
                 patch("cloud_function.ydb_state", return_value=self.state), \
                 patch("cloud_function.LifePay", return_value=self.provider), self.assertLogs(level="ERROR"):
             with self.assertRaisesRegex(RuntimeError, "Облачный вызов не завершён"):
                 handler(report, None)
-        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+        self.assertEqual(self.api.history, [("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})])
 
     def test_start_keeps_the_reply_when_the_checkpoint_crosses_the_deadline(self):
         self.invoke({"operation": "initialize"})

@@ -1,13 +1,13 @@
 """HTTPS transport for the Telegram Bot API. Constructing a client is offline."""
 from concurrent.futures import Future, TimeoutError as ResolverTimeout
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import lru_cache
 from io import BufferedReader, RawIOBase
 import json
 import re
 import socket
 import time
-from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from ipaddress import IPv4Address, ip_address
 from threading import BoundedSemaphore, Thread
 from urllib.error import HTTPError, URLError
@@ -18,6 +18,7 @@ API_HOST = "api.telegram.org"
 FALLBACK_CONNECT_TIMEOUT = 3
 ROUTE_PROBE_TIMEOUT = 2
 ROUTE_CACHE_TTL = 300
+MAX_ERROR_BODY = 16384
 # A timed-out libc lookup can keep running. Limit those workers and leave numeric routes available.
 DNS_SLOTS = BoundedSemaphore(2)
 
@@ -39,6 +40,10 @@ class TelegramNotSent(TelegramAPIError):
 
     def __init__(self):
         super().__init__(None)
+
+
+class TelegramDeadlineExceeded(TimeoutError):
+    """The invocation ran out of time before a full socket timeout."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -90,8 +95,20 @@ def remaining_timeout(timeout, deadline):
         return timeout
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise TimeoutError("Истекло время обращения к Telegram")
+        raise TelegramDeadlineExceeded("Истекло время обращения к Telegram")
     return min(timeout, remaining)
+
+
+@contextmanager
+def operation_timeout(timeout, deadline):
+    allowed = remaining_timeout(timeout, deadline)
+    try:
+        yield allowed
+    except (TimeoutError, socket.timeout) as error:
+        # A full socket timeout can reach Python just after the invocation deadline.
+        if deadline is not None and allowed < timeout and time.monotonic() >= deadline:
+            raise TelegramDeadlineExceeded("Истекло время обращения к Telegram") from error
+        raise
 
 
 def resolve_before(address, timeout, deadline):
@@ -133,15 +150,15 @@ def connect_before(address, timeout, source_address, deadline):
     error = OSError("Не найден адрес Telegram")
     for family, socktype, proto, _, peer in resolve_before(address, timeout, deadline):
         # Resolution can return several addresses after spending part of the budget.
-        allowed = remaining_timeout(timeout, deadline)
         sock = None
         try:
-            sock = socket.socket(family, socktype, proto)
-            if source_address:
-                sock.bind(source_address)
-            sock.settimeout(allowed)
-            sock.connect(peer)
-            return sock
+            with operation_timeout(timeout, deadline) as allowed:
+                sock = socket.socket(family, socktype, proto)
+                if source_address:
+                    sock.bind(source_address)
+                sock.settimeout(allowed)
+                sock.connect(peer)
+                return sock
         except OSError as failed:
             if sock is not None:
                 sock.close()
@@ -164,8 +181,9 @@ class DeadlineReader(RawIOBase):
         return True
 
     def readinto(self, buffer):
-        self.sock.settimeout(remaining_timeout(self.timeout, self.deadline))
-        count = self.raw.readinto(buffer)
+        with operation_timeout(self.timeout, self.deadline) as allowed:
+            self.sock.settimeout(allowed)
+            count = self.raw.readinto(buffer)
         remaining_timeout(self.timeout, self.deadline)
         return count
 
@@ -192,6 +210,8 @@ class TelegramHTTPSConnection(HTTPSConnection):
         if preferred is not None:
             try:
                 return self.connect_to(preferred)
+            except TelegramDeadlineExceeded:
+                raise
             except OSError:
                 self.routes.invalidate()
         try:
@@ -215,9 +235,10 @@ class TelegramHTTPSConnection(HTTPSConnection):
         self._create_connection = open_socket
         try:
             HTTPConnection.connect(self)
-            if self.deadline is not None or (peer is not None and self.timeout > FALLBACK_CONNECT_TIMEOUT):
-                self.sock.settimeout(remaining_timeout(self.timeout, self.deadline))
-            self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host)
+            with operation_timeout(self.timeout, self.deadline) as allowed:
+                if self.deadline is not None or (peer is not None and self.timeout > FALLBACK_CONNECT_TIMEOUT):
+                    self.sock.settimeout(allowed)
+                self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host)
             self._tls_ready = True
         except (OSError, HTTPException, TelegramNotSent):
             sock, self.sock = self.sock, None
@@ -226,19 +247,21 @@ class TelegramHTTPSConnection(HTTPSConnection):
             raise
 
     def send(self, data):
-        if self.deadline is not None:
-            try:
-                if self.sock is None and not self._request_started:
-                    self.connect()
-                self.sock.settimeout(remaining_timeout(self.timeout, self.deadline))
-            except (OSError, HTTPException):
-                if not self._request_started:
-                    raise TelegramNotSent() from None
-                raise
-            # A proxy can write CONNECT during connect(), before the Bot API request.
-            if self._tls_ready:
-                self._request_started = True
-        super().send(data)
+        if self.deadline is None:
+            return super().send(data)
+        try:
+            if self.sock is None and not self._request_started:
+                self.connect()
+            with operation_timeout(self.timeout, self.deadline) as allowed:
+                self.sock.settimeout(allowed)
+                # A proxy can write CONNECT during connect(), before the Bot API request.
+                if self._tls_ready:
+                    self._request_started = True
+                super().send(data)
+        except (OSError, HTTPException):
+            if not self._request_started:
+                raise TelegramNotSent() from None
+            raise
 
     def response_with_deadline(self, sock, *args, **kwargs):
         return HTTPResponse(DeadlineReader(sock, self.timeout, self.deadline), *args, **kwargs)
@@ -292,6 +315,12 @@ class TelegramAPI:
         if self._https and self._https.cache and (not getproxies().get("https") or proxy_bypass(API_HOST)):
             self._https.prepare()
 
+    def _invalidate_on_failure(self, error):
+        # urllib wraps failures during the request, while reads may raise directly.
+        cause = error.reason if isinstance(error, URLError) else error
+        if self._https and not isinstance(cause, TelegramDeadlineExceeded):
+            self._https.invalidate()
+
     def call(self, method, params):
         if method not in ("getUpdates", "sendMessage", "editMessageText", "answerCallbackQuery"):
             raise ValueError("Неизвестный метод Telegram Bot API")
@@ -306,15 +335,23 @@ class TelegramAPI:
             code = error.code
             if self._https and 500 <= code < 600:
                 self._https.invalidate()
+            # A bare 400 may mean "message is not modified". Only a decoded
+            # Telegram rejection can justify sending a new message instead.
+            if method == "editMessageText" and code == 400:
+                code = None
             try:
                 with error:
-                    raw = error.read(16384)
-            except (OSError, HTTPException):
+                    raw = error.read(MAX_ERROR_BODY + 1)
+                    if len(raw) > MAX_ERROR_BODY:
+                        raise TelegramAPIError(code) from None
+                    # A bounded HTTPResponse.read can return early on EOF.
+                    if getattr(error.fp, "length", None):
+                        raise IncompleteRead(raw)
+            except (OSError, HTTPException) as failure:
+                self._invalidate_on_failure(failure)
                 raise TelegramAPIError(code) from None
-        except (OSError, URLError, HTTPException):
-            if self._https:
-                # The next invocation can probe again. This POST may have reached Telegram.
-                self._https.invalidate()
+        except (OSError, URLError, HTTPException) as error:
+            self._invalidate_on_failure(error)
             raise TelegramAPIError(None) from None
         try:
             payload = json.loads(raw)
@@ -328,6 +365,9 @@ class TelegramAPI:
         retry = parameters.get("retry_after") if isinstance(parameters, dict) else None
         description = payload.get("description", "")
         code = payload.get("error_code", code)
+        if method == "editMessageText" and code == 400 and (
+                payload.get("ok") is not False or not isinstance(description, str) or not description.strip()):
+            raise TelegramAPIError(None)
         raise TelegramAPIError(code if type(code) is int else 502,
                                retry if type(retry) is int and retry > 0 else None,
                                not_modified=code == 400 and isinstance(description, str)

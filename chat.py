@@ -10,6 +10,7 @@ from simulator import FAULTS, MOSCOW, payment_time
 RECEIPTS = {"pending":"Требует сверки", "printed":"Фискализация подтверждена",
             "manual_ok":"Проверен администратором", "problem":"Требует исправления"}
 CONFIRM_LABEL = "Получить ссылку"
+REPORT_LABEL = "Отчёт за месяц"
 RECEIPT_LABELS = {"manual_ok": "Чек сверен", "problem": "Ошибка в чеке"}
 DELIVERY = {"manual":"Ручная отправка", "queued":"Передано имитатору почты",
             "delivered":"Имитатор подтвердил доставку"}
@@ -113,8 +114,8 @@ class Chat:
             label = f"Счетов в списке: {result['count']}" if result["count"] else "Счетов за месяц нет."
             if pages > 1:
                 label += f" · Страница {page+1} из {pages}"
-            return screen("Отчёт за месяц", [result["summary"], label, *result["lines"]],
-                          controls, report=result["summary"], status_labels=marks)
+            return screen(REPORT_LABEL, [result["summary"], label, *result["lines"]],
+                          controls, report=result["summary"], report_month=month, status_labels=marks)
         if action in ("sim_bill","status","set_fault","network","webhook","receipt_event","delivered"):
             if not self.b.browser_demo:
                 raise Denied("Действие имитатора недоступно")
@@ -247,8 +248,7 @@ class Chat:
                     message.append("Выберите сумму в новом счёте, чтобы получить первую ссылку на оплату.")
             options.append(button("Мои счета", "orders"))
         if actor in (self.b.staff.owner, self.b.staff.manager):
-            month = datetime.fromtimestamp(self.b.clock(),MOSCOW).strftime("%Y-%m")
-            options.append(button("Отчёт за месяц","report",{"month":month}))
+            options.append(button(REPORT_LABEL, "report"))
         if actor == self.b.staff.owner:
             options.append(button("Кто может выставлять ссылки", "issuer_access"))
         if not options:

@@ -12,12 +12,13 @@ from decimal import Decimal
 from pathlib import Path
 
 from billing import Denied, rubles
-from chat import CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, button, field, screen
+from chat import CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, button, field, screen
 from database import connection
 from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 
 UPDATE_RETENTION = 2 * 86400  # Telegram queues unconfirmed updates for up to 24 hours.
 BUTTON_TTL = 30 * 86400
+STALE_BUTTON_HINT = "Кнопка уже использована или устарела. Откройте /start."
 FORM_TTL = 30 * 60
 PAGE_SIZE = 8
 PRICE_FORM_ACTIONS = ("price", "invoice_price")
@@ -64,6 +65,21 @@ def private_event(update):
     return actor, None, None, None, message.get("text")
 
 
+def legacy_report_menu(update, button_key):
+    # Older home and calendar buttons both stored just a month. Only the
+    # original keyboard can distinguish the home shortcut from a chosen month.
+    message = update["callback_query"]["message"]
+    keyboard = mapping(message.get("reply_markup")).get("inline_keyboard")
+    if not isinstance(keyboard, list):
+        return False
+    for row in keyboard:
+        if isinstance(row, list):
+            for option in row:
+                if mapping(option).get("callback_data") == button_key:
+                    return option.get("text") == REPORT_LABEL
+    return False
+
+
 class TelegramBot:
     def __init__(self, chat, api, state_path, *, clock=time.time):
         self.chat, self.api, self.clock = chat, api, clock
@@ -81,6 +97,9 @@ class TelegramBot:
                 CREATE TABLE IF NOT EXISTS telegram_updates (
                     update_id INTEGER PRIMARY KEY, callback_id TEXT UNIQUE,
                     received_at REAL NOT NULL, reply TEXT
+                );
+                CREATE TABLE IF NOT EXISTS telegram_rejected_callbacks (
+                    update_id INTEGER PRIMARY KEY REFERENCES telegram_updates(update_id) ON DELETE CASCADE
                 );
                 CREATE TABLE IF NOT EXISTS telegram_buttons (
                     token TEXT PRIMARY KEY, actor INTEGER NOT NULL, spec TEXT NOT NULL,
@@ -108,7 +127,29 @@ class TelegramBot:
         return db.execute("""SELECT spec FROM telegram_buttons WHERE ? = token AND actor=?
                              AND expires_at>? AND used=0""", (button_key, actor, now)).fetchone()
 
-    def process_update(self, update):
+    @staticmethod
+    def deferred_ack(db, actor, query_id, active):
+        ack = {"callback_query_id": query_id}
+        if active:
+            return ack if json.loads(active["spec"])["action"] == "report" else None
+        # The button may expire while Telegram retries an already accepted report.
+        previous = db.execute("""SELECT reply, rejected.update_id AS rejected_id FROM telegram_updates
+                                 LEFT JOIN telegram_rejected_callbacks AS rejected USING(update_id)
+                                 WHERE callback_id=?""", (query_id,)).fetchone()
+        if not previous:
+            return None
+        # Both a delivered reply and a rejected click have an empty outbox.
+        if previous["reply"] is None:
+            if previous["rejected_id"] is not None:
+                ack["text"] = STALE_BUTTON_HINT
+            return ack
+        reply = json.loads(previous["reply"])
+        gate = reply.get("_gate")
+        if reply.get("chat_id") == actor and isinstance(gate, list) and gate[:1] == ["report"]:
+            return ack
+        return None
+
+    def process_update(self, update, *, defer_report_ack=None):
         uid = update_number(update)
         event = private_event(update) if uid is not None else None
         if not event:
@@ -116,15 +157,18 @@ class TelegramBot:
         actor, message_id, query_id, button_key, message = event
         now = self.clock()
         if query_id:
+            deferred = None
             with connection(self.path) as db:
                 active = self.active_button(db, actor, button_key, now)
-            ack = {"callback_query_id": query_id}
-            if not active:
-                ack["text"] = "Кнопка уже использована или устарела. Откройте /start."
-            try:
-                self.api.call("answerCallbackQuery", ack)
-            except TelegramAPIError:
-                pass  # The callback may expire during a restart; the response still matters.
+                if defer_report_ack is not None:
+                    deferred = self.deferred_ack(db, actor, query_id, active)
+            if deferred is not None:
+                defer_report_ack(deferred)
+            else:
+                ack = {"callback_query_id": query_id}
+                if not active:
+                    ack["text"] = STALE_BUTTON_HINT
+                self.answer_callback(ack)
         with connection(self.path, write=True) as db:
             db.execute("DELETE FROM telegram_updates WHERE reply IS NULL AND received_at<?",
                        (now - UPDATE_RETENTION,))
@@ -137,19 +181,44 @@ class TelegramBot:
             else:
                 row = self.active_button(db, actor, button_key, now) if query_id else None
                 spec = json.loads(row["spec"]) if row else None
+                if (spec and spec["action"] == "report" and spec["params"].keys() == {"month"}
+                        and legacy_report_menu(update, button_key)):
+                    spec["params"] = {}
                 reply = None
                 if spec or not query_id:
                     result = self.dispatch(db, actor, message, spec, button_key, now)
                     if result:
+                        if message_id is not None:
+                            self.supersede_reports(db, actor, message_id)
                         if price_buttons(result["buttons"]):
                             self.save_form(db, actor, {"action": "choose_amount", "order_id": result["order"]["id"]}, now)
                         reply = json.dumps(self.render(db, actor, message_id, result, now))
                 if spec and spec["action"] in ONE_SHOT:
                     db.execute("UPDATE telegram_buttons SET used=1 WHERE ? = token", (button_key,))
                 db.execute("INSERT INTO telegram_updates VALUES(?,?,?,?)", (uid, query_id, now, reply))
+                if query_id and row is None:
+                    db.execute("INSERT INTO telegram_rejected_callbacks (update_id) VALUES(?)", (uid,))
                 reply_id = uid
         if reply:
             self.deliver(reply_id, reply)
+
+    @staticmethod
+    def supersede_reports(db, actor, message_id):
+        # A newer screen takes over this message. Keep the old update for deduplication.
+        pending = db.execute("""SELECT update_id,reply FROM telegram_updates
+                                WHERE callback_id IS NOT NULL AND reply IS NOT NULL""").fetchall()
+        for uid, reply in pending:
+            payload = json.loads(reply)
+            gate = payload.get("_gate")
+            if (payload["chat_id"] == actor and payload["message_id"] == message_id
+                    and gate and gate[0] == "report"):
+                db.execute("UPDATE telegram_updates SET reply=NULL WHERE update_id=?", (uid,))
+
+    def answer_callback(self, ack):
+        try:
+            self.api.call("answerCallbackQuery", ack)
+        except TelegramAPIError:
+            pass  # The callback may expire during a restart; the response still matters.
 
     def deliver_pending(self):
         with connection(self.path) as db:
@@ -166,6 +235,7 @@ class TelegramBot:
         offer_link = payload.pop("_offer_link", False)
         actor = payload["chat_id"]
         allow_confirmation = False
+        report = None
         try:
             if needs_admin and actor != self.chat.b.staff.admin:
                 raise Denied("Сверка недоступна")
@@ -173,12 +243,22 @@ class TelegramBot:
                 scope, params = gate
                 if offer_link or scope == "copy":
                     allow_confirmation = self.refresh_payment_card(payload, actor, params)
+                elif scope == "report":
+                    report = self.screen_for(actor, scope, params, None)
                 else:
                     self.call_chat(actor, scope, params)
         except (Denied, ValueError):
             payload["text"] = "Действие сейчас недоступно. Откройте /start."
             payload["reply_markup"] = {"inline_keyboard": []}
         with connection(self.path, write=True) as db:
+            # Keep identical keyboards stable across ambiguous edits. A changed
+            # report may also need different page buttons, so persist both together.
+            if report is not None and self.message_text(report) != payload["text"]:
+                refreshed = self.render(db, actor, message_id, report, self.clock())
+                reply = json.dumps(refreshed)
+                db.execute("UPDATE telegram_updates SET reply=? WHERE update_id=?", (reply, uid))
+                payload["text"] = refreshed["text"]
+                payload["reply_markup"] = refreshed["reply_markup"]
             presented = self.buttons_for_delivery(db, actor, payload, allow_confirmation=allow_confirmation)
         delivered = False
         try:
@@ -448,6 +528,8 @@ class TelegramBot:
             if result["buttons"] and result["buttons"][-1]["action"] == "orders":
                 result["buttons"][-1] = [result["buttons"][-1], MENU]
         elif action in ("report", "pick_month", "pick_year", "issuer_access", "set_issuer", "orders"):
+            if action == "report" and "report_month" in result:
+                params = {**params, "month": result["report_month"]}
             result["_gate"] = ["issuer_access" if action == "set_issuer" else action, params]
         if action in ("issuer_access", "set_issuer"):
             self.access_list(result, page)

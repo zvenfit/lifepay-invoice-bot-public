@@ -7,7 +7,7 @@ from threading import BoundedSemaphore, Event
 import unittest
 from unittest.mock import Mock, call, patch
 
-from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent, telegram_route
+from telegram_transport import MAX_ERROR_BODY, TelegramAPI, TelegramAPIError, TelegramNotSent, telegram_route
 
 
 standard_connect = socket.create_connection
@@ -206,6 +206,94 @@ class TelegramTransportTests(unittest.TestCase):
         self.assertEqual(self.raw_socket.settimeout.call_args_list, [call(2), call(1)])
         self.tls_socket.sendall.assert_not_called()
 
+    def test_ack_connection_exhausting_its_budget_keeps_cached_route(self):
+        route = telegram_route("192.0.2.1")
+        choice = route.choice = (300, "192.0.2.1")
+        fallback = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+        with patch("telegram_transport.time.monotonic", return_value=49) as clock, \
+                patch("socket.getaddrinfo", return_value=[fallback]) as resolve, \
+                patch("socket.socket", return_value=self.raw_socket):
+            def connect_timeout(_):
+                clock.return_value = 50
+                raise TimeoutError
+
+            self.raw_socket.connect.side_effect = connect_timeout
+            api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+            with self.assertRaises(TelegramNotSent):
+                api.call("answerCallbackQuery", {"callback_query_id": "fixture"})
+
+        resolve.assert_called_once()
+        self.assertIs(route.choice, choice)
+        self.tls_socket.sendall.assert_not_called()
+
+    def test_full_socket_timeout_crossing_deadline_rechecks_route(self):
+        route = telegram_route("192.0.2.1")
+        peer = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))
+        response = Mock(spec=BytesIO)
+        self.tls_socket.makefile.return_value = response
+        for phase, operation in (("tcp", self.raw_socket.connect), ("tls", self.wrap),
+                                 ("write", self.tls_socket.sendall), ("read", response.readinto)):
+            timeout = 3 if phase == "tcp" else 10
+            sock = self.raw_socket if phase in ("tcp", "tls") else self.tls_socket
+            start = 50 - timeout - 0.001
+            with self.subTest(phase=phase), patch("telegram_transport.time.monotonic", return_value=start) as clock, \
+                    patch("socket.getaddrinfo", return_value=[peer]), patch("socket.socket", return_value=self.raw_socket):
+                route.choice = (300, "192.0.2.9")
+
+                def full_timeout(*args, **kwargs):
+                    self.assertEqual(sock.settimeout.call_args.args[0], timeout)
+                    clock.return_value += timeout + 0.002
+                    raise socket.timeout()
+
+                api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+                operation.side_effect = full_timeout
+                try:
+                    with self.assertRaises(TelegramAPIError) as failed:
+                        api.call("answerCallbackQuery", {"callback_query_id": "fixture"})
+                finally:
+                    operation.side_effect = None
+                self.assertEqual(isinstance(failed.exception, TelegramNotSent), phase in ("tcp", "tls"))
+                self.assertIsNone(route.choice)
+                with patch.object(route, "probe", return_value="192.0.2.10") as probe:
+                    next_api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=100)
+                    next_api.prepare_route()
+                probe.assert_called_once_with(False, 100)
+                self.assertEqual(next_api._https.peer, "192.0.2.10")
+
+    def test_ack_deadline_during_http_keeps_route_for_next_update(self):
+        route = telegram_route("192.0.2.1")
+        peer = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))
+        for phase in ("write", "after_headers", "read"):
+            with self.subTest(phase=phase), patch("telegram_transport.time.monotonic", return_value=49) as clock, \
+                    patch("socket.getaddrinfo", return_value=[peer]), patch("socket.socket", return_value=self.raw_socket):
+                choice = route.choice = (300, "192.0.2.9")
+                self.tls_socket.reset_mock()
+
+                def send(data):
+                    if phase == "write":
+                        clock.return_value = 50
+                        raise socket.timeout()
+                    if phase == "after_headers":
+                        clock.return_value = 50
+
+                class LateResponse(BytesIO):
+                    def readinto(self, buffer):
+                        count = super().readinto(buffer)
+                        clock.return_value = 50
+                        return count
+
+                self.tls_socket.sendall.side_effect = send
+                self.tls_socket.makefile.return_value = LateResponse(self.reply)
+                api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+                with self.assertRaises(TelegramAPIError) as failed:
+                    api.call("answerCallbackQuery", {"callback_query_id": "fixture"})
+                self.assertNotIsInstance(failed.exception, TelegramNotSent)
+                self.assertEqual(self.tls_socket.sendall.call_count, 2 if phase == "read" else 1)
+                self.assertIs(route.choice, choice)
+                with patch.object(route, "probe") as probe:
+                    TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=100).prepare_route()
+                probe.assert_not_called()
+
     def test_second_dns_address_cannot_start_after_budget_expires(self):
         primary = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.9", 443))
         secondary = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 443))
@@ -319,6 +407,47 @@ class TelegramTransportTests(unittest.TestCase):
         self.assertNotIsInstance(failed.exception, TelegramNotSent)
         self.tls_socket.sendall.assert_called_once()
         self.assertTrue(self.tls_socket.sendall.call_args.args[0].startswith(b"POST "))
+
+    def test_http_error_body_timeout_rechecks_route_only_for_full_timeout(self):
+        route = telegram_route("192.0.2.1")
+        for code in (400, 408, 429):
+            for start, recheck in ((39.999, True), (49, False)):
+                with self.subTest(code=code, start=start), \
+                        patch("telegram_transport.time.monotonic", return_value=start) as clock, \
+                        patch("telegram_transport.connect_before", return_value=self.raw_socket):
+                    route.choice = (300, "192.0.2.9")
+                    headers = f"HTTP/1.1 {code} Error\r\nContent-Length: 21\r\n\r\n".encode()
+
+                    class StalledBody(BytesIO):
+                        def readinto(self, buffer):
+                            if self.tell() == 0:
+                                return super().readinto(buffer)
+                            clock.return_value = 50.001
+                            raise socket.timeout()
+
+                    self.tls_socket.makefile.return_value = StalledBody(headers)
+                    api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+                    with self.assertRaises(TelegramAPIError) as failed:
+                        api.call("answerCallbackQuery", {"callback_query_id": "fixture"})
+                    self.assertEqual(failed.exception.code, code)
+                    with patch.object(route, "probe", return_value="192.0.2.10") as probe:
+                        next_api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=100)
+                        next_api.prepare_route()
+                    self.assertEqual(probe.call_count, int(recheck))
+                    self.assertEqual(next_api._https.peer, "192.0.2.10" if recheck else "192.0.2.9")
+
+    def test_edit_needs_a_complete_telegram_error_before_falling_back(self):
+        rejected = b'{"ok":false,"error_code":400,"description":"Bad Request: message cannot be edited"}'
+        for body, missing, expected in (
+                (rejected, 0, 400), (rejected, 5, None), (rejected.ljust(MAX_ERROR_BODY) + b"x", 0, None),
+                (b'{"ok":', 0, None), (b'{"ok":false,"error_code":400}', 0, None)):
+            with self.subTest(size=len(body), missing=missing):
+                header = f"HTTP/1.1 400 Bad Request\r\nContent-Length: {len(body) + missing}\r\n\r\n".encode()
+                self.tls_socket.makefile.return_value = BytesIO(header + body)
+                with self.assertRaises(TelegramAPIError) as failed:
+                    self.api.call("editMessageText", {"chat_id": 1, "message_id": 2, "text": "fixture"})
+                self.assertEqual(failed.exception.code, expected)
+                self.assertFalse(failed.exception.not_modified)
 
     def test_503_head_is_not_cached(self):
         self.connect.side_effect = [TimeoutError, self.raw_socket]
