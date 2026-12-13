@@ -13,6 +13,8 @@ from threading import BoundedSemaphore, Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies, proxy_bypass
 
+from telegram_timing import connection_time, measure
+
 
 API_HOST = "api.telegram.org"
 FALLBACK_CONNECT_TIMEOUT = 3
@@ -61,7 +63,8 @@ class TelegramRoute:
         if choice and time.monotonic() < choice[0]:
             return choice
         for fallback in (False, True):
-            address = self.probe(fallback, deadline)
+            with measure("probe_fallback" if fallback else "probe_primary"):
+                address = self.probe(fallback, deadline)
             if address is not None:
                 choice = (time.monotonic() + ROUTE_CACHE_TTL, address)
                 self.choice = choice
@@ -206,20 +209,27 @@ class TelegramHTTPSConnection(HTTPSConnection):
             self.response_class = self.response_with_deadline
 
     def connect(self):
+        with connection_time():
+            return self._connect()
+
+    def _connect(self):
         preferred = self.routes.peer if self.routes else None
         if preferred is not None:
             try:
-                return self.connect_to(preferred)
+                with connection_time("selected"):
+                    return self.connect_to(preferred)
             except TelegramDeadlineExceeded:
                 raise
             except OSError:
                 self.routes.invalidate()
         try:
-            self.connect_to()
+            with connection_time("primary"):
+                self.connect_to()
         except OSError:
             if self.routes is None or preferred == self.routes.cache.fallback_ipv4:
                 raise
-            self.connect_to(self.routes.cache.fallback_ipv4)
+            with connection_time("fallback"):
+                self.connect_to(self.routes.cache.fallback_ipv4)
         if self.routes:
             self.routes.peer = self.sock.getpeername()[0]
 
@@ -238,7 +248,8 @@ class TelegramHTTPSConnection(HTTPSConnection):
             with operation_timeout(self.timeout, self.deadline) as allowed:
                 if self.deadline is not None or (peer is not None and self.timeout > FALLBACK_CONNECT_TIMEOUT):
                     self.sock.settimeout(allowed)
-                self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host)
+                with connection_time("tls"):
+                    self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host)
             self._tls_ready = True
         except (OSError, HTTPException, TelegramNotSent):
             sock, self.sock = self.sock, None

@@ -1,12 +1,14 @@
 """Exercise the Bot API connection fallback without outgoing sockets."""
-from contextlib import ExitStack
-from io import BytesIO, RawIOBase
+from contextlib import ExitStack, redirect_stdout
+from io import BytesIO, RawIOBase, StringIO
+import json
 import socket
 import ssl
 from threading import BoundedSemaphore, Event
 import unittest
 from unittest.mock import Mock, call, patch
 
+from telegram_timing import TelegramTiming, measure, telegram_request
 from telegram_transport import MAX_ERROR_BODY, TelegramAPI, TelegramAPIError, TelegramNotSent, telegram_route
 
 
@@ -38,6 +40,109 @@ class TelegramTransportTests(unittest.TestCase):
     def test_dns_route_stays_first(self):
         self.assertTrue(self.api.call("sendMessage", {"chat_id": 10, "text": "fixture"}))
         self.connect.assert_called_once_with(("api.telegram.org", 443), 10, None)
+
+    def test_timing_distinguishes_probes_connection_and_waiting_for_telegram(self):
+        elapsed = 0
+
+        def connect(address, timeout, source_address):
+            nonlocal elapsed
+            if address[0] == "api.telegram.org":
+                elapsed += 2
+                raise TimeoutError
+            elapsed += 0.125
+            return self.raw_socket
+
+        def response(*args, **kwargs):
+            nonlocal elapsed
+            elapsed += 0.5
+            return BytesIO(self.reply)
+
+        self.connect.side_effect = connect
+        self.tls_socket.makefile.side_effect = response
+        with patch("telegram_transport.time.monotonic", side_effect=lambda: elapsed), redirect_stdout(StringIO()) as out:
+            timing = TelegramTiming(0, "callback", False, 0, None)
+            try:
+                with measure("route"):
+                    self.api.prepare_route()
+                with telegram_request("editMessageText"):
+                    self.api.call("editMessageText", {"text": "private"})
+                with telegram_request("answerCallbackQuery"):
+                    self.api.call("answerCallbackQuery", {"callback_query_id": "private"})
+            finally:
+                timing.finish()
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["probe_primary_ms"], 2000)
+        self.assertEqual(result["probe_fallback_ms"], 625)
+        self.assertEqual(result["route_ms"], 2625)
+        self.assertEqual(result["edit_connect_ms"], 125)
+        self.assertEqual(result["edit_connect_selected_ms"], 125)
+        self.assertEqual(result["edit_connect_attempts"], 1)
+        self.assertEqual(result["edit_ms"], 625)
+        self.assertEqual(result["reply_ms"], 3250)
+        self.assertEqual(result["ack_connect_ms"], 125)
+        self.assertEqual(result["ack_connect_attempts"], 1)
+        self.assertEqual(result["ack_ms"], 625)
+        self.assertEqual(result["total_ms"], 3875)
+        self.assertFalse(any(key.startswith("other_") for key in result))
+        for value in ("private", "fixture", "192.0.2.1"):
+            self.assertNotIn(value, out.getvalue())
+
+    def test_timing_separates_slow_tls_from_rerouting_before_one_post(self):
+        def capture(failures):
+            elapsed = 0
+            telegram_route("192.0.2.1").choice = (300, "192.0.2.9")
+            self.tls_socket.reset_mock()
+            self.tls_socket.makefile.return_value = BytesIO(self.reply)
+
+            def connect(address, timeout, source_address, deadline):
+                nonlocal elapsed
+                if address[0] in failures:
+                    elapsed += failures[address[0]]
+                    raise TimeoutError("private")
+                return self.raw_socket
+
+            def handshake(sock, **kwargs):
+                nonlocal elapsed
+                elapsed += 0.75 if failures else 3.75
+                return self.tls_socket
+
+            self.wrap.side_effect = handshake
+            with patch("telegram_transport.connect_before", side_effect=connect), \
+                    patch("telegram_transport.time.monotonic", side_effect=lambda: elapsed), \
+                    redirect_stdout(StringIO()) as out:
+                api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+                timing = TelegramTiming(0, "callback", False, 0, None)
+                try:
+                    with telegram_request("editMessageText"):
+                        self.assertTrue(api.call("editMessageText", {"text": "private"}))
+                finally:
+                    timing.finish()
+            data = b"".join(args[0] for args, _ in self.tls_socket.sendall.call_args_list)
+            self.assertEqual(data.count(b"POST "), 1)
+            for value in ("private", "fixture", "192.0.2.", "api.telegram.org"):
+                self.assertNotIn(value, out.getvalue())
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["reply_ms"], 3750)
+            self.assertEqual(result["edit_connect_ms"], 3750)
+            self.assertNotIn("edit_connect_failed", result)
+            return result
+
+        slow = capture({})
+        rerouted = capture({"192.0.2.9": 3})
+        fallback = capture({"192.0.2.9": 2, "api.telegram.org": 1})
+        self.assertEqual(slow["edit_connect_attempts"], 1)
+        self.assertEqual(slow["edit_connect_selected_ms"], 3750)
+        self.assertEqual(slow["edit_connect_tls_ms"], 3750)
+        self.assertNotIn("edit_connect_primary_ms", slow)
+        self.assertEqual(rerouted["edit_connect_attempts"], 2)
+        self.assertTrue(rerouted["edit_connect_selected_failed"])
+        self.assertEqual(rerouted["edit_connect_selected_ms"], 3000)
+        self.assertEqual(rerouted["edit_connect_primary_ms"], 750)
+        self.assertEqual(rerouted["edit_connect_tls_ms"], 750)
+        self.assertNotIn("edit_connect_fallback_ms", rerouted)
+        self.assertEqual(fallback["edit_connect_attempts"], 3)
+        self.assertTrue(fallback["edit_connect_primary_failed"])
+        self.assertEqual(fallback["edit_connect_fallback_ms"], 750)
 
     def test_connect_timeout_selects_fallback_before_sending(self):
         self.connect.side_effect = [TimeoutError, self.raw_socket]

@@ -28,6 +28,7 @@ from scripts.cloud_package import MODULES, package, prepare_import, verify_versi
 from scripts.deploy_cloud import (CREATE_VERSION_METADATA, DeploymentError, FUNCTIONS, TRIGGERS, exchange, publish, request,
                                   select_candidate, version_creation_key)
 from telegram_bot import BUTTON_TTL
+from telegram_timing import TelegramTiming
 from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
 
@@ -536,10 +537,178 @@ class CloudTest(unittest.TestCase):
                 patch.object(self.api, "prepare_route", create=True, side_effect=prepare_route), \
                 patch.object(Billing, "monthly_report", calculate_report), \
                 patch("cloud_function.ydb_state", return_value=self.state), \
-                patch("cloud_function.LifePay", return_value=self.provider), self.assertLogs(level="ERROR"):
+                patch("cloud_function.LifePay", return_value=self.provider), self.assertLogs(level="ERROR"), \
+                redirect_stdout(StringIO()) as output:
             with self.assertRaisesRegex(RuntimeError, "Облачный вызов не завершён"):
                 handler(report, None)
         self.assertEqual(self.api.history, [("answerCallbackQuery", {"callback_query_id": report["callback_query"]["id"]})])
+        record = json.loads(output.getvalue())
+        self.assertFalse(record["ok"])
+        self.assertEqual(record["route_ms"], 18000)
+        self.assertEqual(record["report_ms"], 22000)
+        self.assertNotIn("reply_ms", record)
+
+    @contextmanager
+    def timing_environment(self):
+        env = {"ZVENFIT_CLOUD_CONFIG": json.dumps(self.settings), "ZVENFIT_ISSUANCE_MODE": "paused",
+               "ZVENFIT_TELEGRAM_BOT_TOKEN": "1234:fixture", "ZVENFIT_LIFEPAY_LOGIN": self.login,
+               "ZVENFIT_LIFEPAY_API_KEY": "fixture-key"}
+        with patch.dict("os.environ", env, clear=True), patch("cloud_function.TelegramAPI", return_value=self.api), \
+                patch("cloud_function.LifePay", return_value=self.provider), \
+                patch("cloud_function._INVOCATIONS", iter(range(10))), \
+                patch("cloud_function.ydb_state", return_value=self.state) as get_state, \
+                redirect_stdout(StringIO()) as output:
+            yield get_state, output
+
+    def test_acquisition_timing_distinguishes_checkout_transaction_and_retry(self):
+        def capture(scenario):
+            elapsed = 0
+            row = SimpleNamespace(leased_until=0, holder="", snapshot=b"fixture")
+
+            def delay(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+
+            @contextmanager
+            def execute(query, parameters=None, *, commit_tx=False, settings):
+                if commit_tx:
+                    delay(2.625 if scenario == "transaction" or row.holder else 0)
+                    row.holder = parameters.get("$holder", row.holder)
+                    row.leased_until = parameters.get("$until", 0)
+                    yield []
+                else:
+                    delay(2.625 if scenario == "transaction" or row.holder else 0)
+                    yield [SimpleNamespace(rows=[row])]
+
+            def checkout(operation, *, retry_settings):
+                if row.holder:
+                    delay(1)  # Saving and releasing must not count towards acquisition.
+                elif scenario == "session":
+                    delay(5.25)
+                elif scenario == "retry" and not elapsed:
+                    delay(5)
+                    raise TimeoutError("private")
+                return operation(SimpleNamespace(transaction=lambda _: nullcontext(SimpleNamespace(execute=execute))))
+
+            sdk = Mock()
+            sdk.BaseRequestSettings.return_value.with_timeout.return_value.with_operation_timeout.return_value = (
+                SimpleNamespace(timeout=5, operation_timeout=4))
+            state = YdbState(SimpleNamespace(retry_operation_sync=checkout), sdk, clock=lambda: 0)
+            with patch("cloud_state.time.monotonic", side_effect=lambda: elapsed), \
+                    patch("cloud_state.time.sleep", side_effect=delay), redirect_stdout(StringIO()) as output:
+                timing = TelegramTiming(0, "callback", False, 0, None)
+                try:
+                    with state.lease(acquire_deadline=38, release_deadline=59) as (holder, data):
+                        state.save(holder, data, deadline=38)
+                finally:
+                    timing.finish()
+            self.assertNotIn("private", output.getvalue())
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["ydb_acquire_ms"], 5250)
+            return result
+
+        session, transaction, retry = map(capture, ("session", "transaction", "retry"))
+        self.assertEqual(session["ydb_acquire_session_ms"], 5250)
+        self.assertEqual(session["ydb_acquire_tx_ms"], 0)
+        self.assertNotIn("ydb_acquire_retry_ms", session)
+        self.assertEqual(transaction["ydb_acquire_session_ms"], 0)
+        self.assertEqual(transaction["ydb_acquire_tx_ms"], 5250)
+        self.assertEqual(retry["ydb_acquire_session_ms"], 5000)
+        self.assertTrue(retry["ydb_acquire_session_failed"])
+        self.assertEqual(retry["ydb_acquire_tx_ms"], 0)
+        self.assertEqual(retry["ydb_acquire_retry_ms"], 250)
+        self.assertEqual(retry["ydb_acquire_retries"], 1)
+        self.assertNotIn("busy_retries", retry)
+
+    def test_timing_separates_busy_acquisition_report_delivery_and_slow_ack(self):
+        self.invoke({"operation": "initialize"})
+        state = YdbState(None, Mock())
+        elapsed = 0
+
+        def delay(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def connect():
+            delay(0.125)
+            return state
+
+        def acquire(*args, **kwargs):
+            if elapsed < 0.25:
+                raise StateBusy()
+            return self.state.data
+
+        calculate = Billing.monthly_report
+        send = self.api.call
+
+        def report(*args, **kwargs):
+            delay(0.0625)
+            return calculate(*args, **kwargs)
+
+        def deliver(method, params):
+            if method == "answerCallbackQuery":
+                delay(5)
+                raise TelegramAPIError(None)
+            delay(0.5)
+            return send(method, params)
+
+        context = SimpleNamespace(request_id="11111111-1234-4321-8765-123456789abc")
+        with self.timing_environment() as (get_state, output), \
+                patch("cloud_function.time.monotonic", side_effect=lambda: elapsed), \
+                patch("cloud_state.time.sleep", side_effect=delay), \
+                patch.object(state, "acquire", side_effect=acquire), \
+                patch.object(state, "save", side_effect=lambda *a, **kw: delay(0.25)), \
+                patch.object(state, "release", side_effect=lambda *a, **kw: delay(0.125)), \
+                patch.object(Billing, "monthly_report", report), patch.object(self.api, "call", side_effect=deliver):
+            handler(self.telegram(OWNER), context)
+            elapsed = 0
+            get_state.side_effect = connect
+            event = self.telegram(OWNER, label="Отчёт за месяц")
+            event["callback_query"]["id"] = "private-callback"
+            self.assertTrue(handler(event, None)["ok"])
+        start, result = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(start["event"], "telegram_timing")
+        self.assertEqual(start["request_id"], context.request_id)
+        self.assertEqual(start["action"], "start")
+        self.assertTrue(start["first_invocation"])
+        self.assertGreaterEqual(start["module_load_ms"], 0)
+        self.assertEqual(start["send_ms"], 500)
+        self.assertEqual(start["reply_ms"], 500)
+        self.assertFalse(result["first_invocation"])
+        self.assertNotIn("module_load_ms", result)
+        self.assertNotIn("send_ms", result)
+        self.assertEqual(result["action"], "report")
+        self.assertEqual(result["ydb_init_ms"], 125)
+        self.assertEqual(result["ydb_acquire_ms"], 250)
+        self.assertEqual(result["ydb_acquire_retry_ms"], 250)
+        self.assertEqual(result["ydb_acquire_retries"], 1)
+        self.assertEqual(result["busy_retries"], 1)
+        self.assertEqual(result["report_ms"], 125)  # Includes the recheck before delivery.
+        self.assertEqual(result["ydb_before_reply_ms"], 250)
+        self.assertEqual(result["edit_ms"], 500)
+        self.assertEqual(result["reply_ms"], 1250)
+        self.assertEqual(result["ydb_checkpoint_ms"], 250)
+        self.assertEqual(result["ydb_release_ms"], 125)
+        self.assertEqual(result["ack_ms"], 5000)
+        self.assertTrue(result["ack_failed"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["total_ms"], 6625)
+        for value in (str(OWNER), "private-callback", event["callback_query"]["data"], "fixture", self.login):
+            self.assertNotIn(value, output.getvalue())
+        self.assertEqual(self.provider.creations, [])
+
+    def test_timing_does_not_log_private_messages_or_affect_delivery_on_output_failure(self):
+        self.invoke({"operation": "initialize"})
+        with self.timing_environment() as (_, output):
+            with patch("telegram_timing.print", side_effect=BrokenPipeError):
+                self.assertTrue(handler(self.telegram(OWNER), None)["ok"])
+            handler(self.telegram(OWNER, text="private-note"), SimpleNamespace(request_id="private-id"))
+            handler({"operation": "health", "expected_version": "test"}, SimpleNamespace(function_version="test"))
+        row = json.loads(output.getvalue())
+        self.assertEqual(row["action"], "message")
+        self.assertFalse(row["first_invocation"])
+        self.assertNotIn("private", output.getvalue())
+        self.assertEqual([method for method, _ in self.api.history], ["sendMessage", "sendMessage"])
 
     def test_start_keeps_the_reply_when_the_checkpoint_crosses_the_deadline(self):
         self.invoke({"operation": "initialize"})
