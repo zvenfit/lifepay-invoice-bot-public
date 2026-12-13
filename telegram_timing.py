@@ -70,6 +70,12 @@ def telegram_request(method):
         timing.method = None
 
 
+def note_probe(fallback, seconds):
+    timing = _active.get()
+    if timing is not None:
+        timing.fields["probe_fallback_ms" if fallback else "probe_primary_ms"] = seconds * 1000
+
+
 def connection_time(stage=None):
     timing = _active.get()
     if timing is None or timing.method is None:
