@@ -6,6 +6,7 @@ from billing import (MONTHS, ORDER_MARKS, ORDER_PAGE_SIZE, REPORT_MARKS, SECOND,
                      Denied, bill_dates, order_number, rubles, status_mark, valid_invoice_description)
 from database import connection
 from simulator import FAULTS, MOSCOW, payment_time
+from telegram_timing import measure
 
 RECEIPTS = {"pending":"Требует сверки", "printed":"Фискализация подтверждена",
             "manual_ok":"Проверен администратором", "problem":"Требует исправления"}
@@ -96,7 +97,8 @@ class Chat:
             month = p.get("month")
             if month is None:
                 month = datetime.fromtimestamp(self.b.clock(), MOSCOW).strftime("%Y-%m")
-            result = self.b.monthly_report(month, p.get("page", 0))
+            with measure("report"):
+                result = self.b.monthly_report(month, p.get("page", 0))
             page, pages = result["page"], result["pages"]
             filters = {"month": month}
             controls = []

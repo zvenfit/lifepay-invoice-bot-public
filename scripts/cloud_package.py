@@ -11,7 +11,7 @@ from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("billing", "chat", "cloud_function", "cloud_state", "database", "lifepay",
-           "ops", "pilot", "simulator", "staff", "telegram_bot", "telegram_transport")
+           "ops", "pilot", "simulator", "staff", "telegram_bot", "telegram_timing", "telegram_transport")
 
 
 def package(destination):

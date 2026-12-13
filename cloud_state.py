@@ -1,6 +1,6 @@
 """Durable, fenced checkpoints for the two SQLite databases in Cloud Functions."""
 from concurrent.futures import FIRST_COMPLETED, Future, TimeoutError as FutureTimeout, wait
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -13,6 +13,7 @@ from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from ops import DATABASES
+from telegram_timing import measure, note_acquire_retry
 
 # The hosted version times out after 60 seconds. Leave time for clock skew
 # and a terminated invocation before a lease can change hands.
@@ -72,7 +73,7 @@ def state_time_remaining(deadline):
     return remaining
 
 
-def retry_state_change(operation, deadline, *, retryable):
+def retry_state_change(operation, deadline, *, retryable, acquiring=False):
     delay = 0.25
     while True:
         state_time_remaining(deadline)
@@ -81,7 +82,10 @@ def retry_state_change(operation, deadline, *, retryable):
         except Exception as error:
             if not retryable(error) or time.monotonic() + delay >= deadline:
                 raise
-            time.sleep(delay)
+            if acquiring:
+                note_acquire_retry(busy=isinstance(error, StateBusy))
+            with measure("ydb_acquire_retry") if acquiring else nullcontext():
+                time.sleep(delay)
             delay = min(delay * 2, 1)
 
 
@@ -144,7 +148,20 @@ class YdbState:
                     tx.rollback(settings=settings)
                     raise
 
-        return self.pool.retry_operation_sync(operation, retry_settings=self.retries(deadline=deadline))
+        retries = self.retries(deadline=deadline)
+        if query != READ or deadline is None:
+            return self.pool.retry_operation_sync(operation, retry_settings=retries)
+
+        # With a deadline the SDK runs at most one callback per checkout.
+        # A timeout before the callback still counts as time waiting for a session.
+        with ExitStack() as checkout:
+            def timed_operation(session):
+                checkout.close()
+                with measure("ydb_acquire_tx"):
+                    return operation(session)
+
+            checkout.enter_context(measure("ydb_acquire_session"))
+            return self.pool.retry_operation_sync(timed_operation, retry_settings=retries)
 
     def commit(self, tx, query, parameters=None, *, deadline=None):
         with tx.execute(query, parameters, commit_tx=True, settings=self.request_settings(deadline)) as result:
@@ -209,7 +226,7 @@ class YdbState:
             return retry_state_change(
                 lambda deadline: self.acquire(holder, initialize=initialize, deadline=deadline,
                                               note_possible_commit=note_possible_commit),
-                acquire_deadline, retryable=lambda error: (
+                acquire_deadline, acquiring=True, retryable=lambda error: (
                     (retry_busy and isinstance(error, StateBusy)) or self.retryable(error)))
 
         def release_holder():
@@ -220,15 +237,18 @@ class YdbState:
                                    release_deadline, retryable=self.retryable)
 
         try:
-            snapshot = acquire_snapshot()
+            with measure("ydb_acquire"):
+                snapshot = acquire_snapshot()
         except Exception:
             if may_hold_lease:
-                release_holder()
+                with measure("ydb_release"):
+                    release_holder()
             raise
         try:
             yield holder, snapshot
         finally:
-            release_holder()
+            with measure("ydb_release"):
+                release_holder()
 
 
 def query_session_pool(sdk, driver):

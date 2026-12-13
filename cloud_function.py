@@ -1,12 +1,16 @@
 """Private Cloud Functions entry point for Telegram updates and scheduled reads."""
+import time
+
+_IMPORT_STARTED = time.monotonic()
+
 from base64 import b64decode
 from contextlib import ExitStack
+from itertools import count
 import json
 import logging
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import time
 
 from billing import Billing
 from chat import Chat
@@ -16,8 +20,11 @@ from lifepay import LifePay
 from ops import DATABASES, invalidate_telegram_actions, verify_databases
 from pilot import Config, bind_accounts, bind_transport, verify_existing_pair
 from telegram_bot import TelegramBot, private_event, update_number
+from telegram_timing import TelegramTiming, measure, telegram_request
 from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 
+_MODULE_LOAD_MS = (time.monotonic() - _IMPORT_STARTED) * 1000
+_INVOCATIONS = count()
 TIMER = "yandex.cloud.events.serverless.triggers.TimerMessage"
 EFFECT_TIMEOUT = 38
 # Leave the final 10 seconds of the 60-second invocation for the checkpoint and lease release.
@@ -87,7 +94,8 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
                 restore_pair(directory, data)
                 verify_databases(directory, "pilot")
             elif data:
-                restore_pair(directory, data)
+                with measure("restore"):
+                    restore_pair(directory, data)
 
             bills, telegram = (directory / name for name in DATABASES)
             if data:
@@ -97,9 +105,11 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
 
             def checkpoint(*, save_deadline=checkpoint_deadline):
                 state_time_remaining(save_deadline)
-                snapshot = snapshot_pair(directory)
-                retry_state_change(lambda limit: state.save(holder, snapshot, deadline=limit),
-                                   save_deadline, retryable=state.retryable)
+                with measure("snapshot_checkpoint"):
+                    snapshot = snapshot_pair(directory)
+                with measure("ydb_checkpoint"):
+                    retry_state_change(lambda limit: state.save(holder, snapshot, deadline=limit),
+                                       save_deadline, retryable=state.retryable)
 
             def before_effect():
                 checkpoint(save_deadline=deadline)
@@ -107,7 +117,10 @@ def run(event, operation, state, settings, api, provider, *, login, clock=time.t
 
             def before_telegram_effect():
                 check_deadline()
-                state.save(holder, snapshot_pair(directory), deadline=deadline)
+                with measure("snapshot_before_reply"):
+                    snapshot = snapshot_pair(directory)
+                with measure("ydb_before_reply"):
+                    state.save(holder, snapshot, deadline=deadline)
                 check_deadline()
 
             billing = Billing(bills, config.ttl, clock=clock, provider=provider, staff=config.staff,
@@ -172,15 +185,23 @@ class CheckpointedTelegram:
             except Exception as error:
                 # The checkpoint response can be lost after YDB committed the claim.
                 raise TelegramNotSent() from error
-        return self.api.call(method, params)
+        with telegram_request(method):
+            return self.api.call(method, params)
 
 
 def handler(event, context):
+    timing = None
     try:
         started = time.monotonic()
+        first = next(_INVOCATIONS) == 0
         operation = classify(event)
         if operation == "ignore":
             return {"ok": True}
+        if operation == "telegram":
+            action = "callback" if event.get("callback_query") else "message"
+            if action == "message" and event["message"].get("text") == "/start":
+                action = "start"
+            timing = TelegramTiming(started, action, first, _MODULE_LOAD_MS, context)
         version = None
         if operation in ("health", "initialize"):
             version = getattr(context, "function_version", None)
@@ -209,17 +230,24 @@ def handler(event, context):
                           deadline=transport_deadline)
         login = os.environ["ZVENFIT_LIFEPAY_LOGIN"].strip()
         provider = LifePay(login, os.environ["ZVENFIT_LIFEPAY_API_KEY"].strip())
-        state = ydb_state()
+        with measure("ydb_init"):
+            state = ydb_state()
         if operation == "telegram" and fallback_ipv4:
             # Route probes should not keep the YDB lease occupied.
-            api.prepare_route()
+            with measure("route"):
+                api.prepare_route()
         deadline = started + EFFECT_TIMEOUT
         result = run(event, operation, state, settings, api, provider, login=login, deadline=deadline)
         if version is not None:
             result.update(issuance_mode=mode, release_ref=os.environ.get("ZVENFIT_RELEASE_REF"),
                           function_version=version)
+        if timing is not None:
+            timing.fields["ok"] = True
         return result
     except Exception as error:
         # SDK and malformed events can contain credentials or user data.
         logging.error("Сбой облачного вызова. Категория: %s", type(error).__name__)
         raise RuntimeError("Облачный вызов не завершён") from None
+    finally:
+        if timing is not None:
+            timing.finish()
