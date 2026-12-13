@@ -9,20 +9,24 @@ import socket
 import time
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from ipaddress import IPv4Address, ip_address
+from queue import Empty, Queue
 from threading import BoundedSemaphore, Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies, proxy_bypass
 
-from telegram_timing import connection_time, measure
+from telegram_timing import connection_time, note_probe
 
 
 API_HOST = "api.telegram.org"
 FALLBACK_CONNECT_TIMEOUT = 3
 ROUTE_PROBE_TIMEOUT = 2
+PRIMARY_HEAD_START = 0.05
 ROUTE_CACHE_TTL = 300
 MAX_ERROR_BODY = 16384
 # A timed-out libc lookup can keep running. Limit those workers and leave numeric routes available.
 DNS_SLOTS = BoundedSemaphore(2)
+# Allow a fresh pair of probes while previous slow HEAD requests finish.
+PROBE_SLOTS = BoundedSemaphore(4)
 
 
 class TelegramAPIError(Exception):
@@ -62,27 +66,65 @@ class TelegramRoute:
         choice = self.choice
         if choice and time.monotonic() < choice[0]:
             return choice
-        for fallback in (False, True):
-            with measure("probe_fallback" if fallback else "probe_primary"):
+        address = self.first_available(deadline)
+        if address is None:
+            self.invalidate(choice)
+            return None
+        choice = (time.monotonic() + ROUTE_CACHE_TTL, address)
+        self.choice = choice
+        return choice
+
+    def first_available(self, deadline):
+        # Workers only probe HEAD /. Only the caller chooses a peer or sends a Bot API request.
+        results = Queue()
+        slots = PROBE_SLOTS
+
+        def run(fallback):
+            started = time.monotonic()
+            address = None
+            try:
                 address = self.probe(fallback, deadline)
-            if address is not None:
-                choice = (time.monotonic() + ROUTE_CACHE_TTL, address)
-                self.choice = choice
-                return choice
-        self.invalidate(choice)
+            except (OSError, HTTPException, TelegramNotSent):
+                pass
+            finally:
+                slots.release()
+                results.put((fallback, address, time.monotonic() - started))
+
+        pending = 0
+        for fallback, budget in ((False, PRIMARY_HEAD_START), (True, ROUTE_PROBE_TIMEOUT)):
+            started = time.monotonic()
+            if deadline is not None and started >= deadline:
+                break
+            until = started + budget
+            if deadline is not None:
+                until = min(until, deadline)
+            if slots.acquire(blocking=False):
+                try:
+                    Thread(target=run, args=(fallback,), daemon=True).start()
+                    pending += 1
+                except RuntimeError:
+                    slots.release()
+            while pending:
+                try:
+                    used_fallback, address, duration = results.get(timeout=max(0, until - time.monotonic()))
+                except Empty:
+                    break
+                pending -= 1
+                note_probe(used_fallback, duration)
+                if address is not None and (deadline is None or time.monotonic() < deadline):
+                    return address
         return None
 
     def probe(self, fallback, deadline):
+        if deadline is not None:
+            deadline = min(deadline, time.monotonic() + ROUTE_PROBE_TIMEOUT)
         with closing(TelegramHTTPSConnection(API_HOST, routes=None, deadline=deadline,
                                              timeout=ROUTE_PROBE_TIMEOUT)) as connection:
-            try:
-                connection.connect_to(self.fallback_ipv4 if fallback else None)
-                address = connection.sock.getpeername()[0]
-                connection.request("HEAD", "/")
-                with connection.getresponse() as response:
-                    return address if response.status < 500 else None
-            except (OSError, HTTPException, TelegramNotSent):
-                return None
+            connection.connect_to(self.fallback_ipv4 if fallback else None, probe=True)
+            address = connection.sock.getpeername()[0]
+            connection.request("HEAD", "/")
+            with connection.getresponse() as response:
+                return address if response.status < 500 else None
 
     def invalidate(self, choice):
         if self.choice is choice:
@@ -147,15 +189,18 @@ def resolve_before(address, timeout, deadline):
         raise TimeoutError("Истекло время разрешения адреса Telegram") from error
 
 
-def connect_before(address, timeout, source_address, deadline):
+def connect_before(address, timeout, source_address, deadline, *, probe=False):
     if deadline is None:
         return socket.create_connection(address, timeout, source_address)
     error = OSError("Не найден адрес Telegram")
-    for family, socktype, proto, _, peer in resolve_before(address, timeout, deadline):
-        # Resolution can return several addresses after spending part of the budget.
+    peers = resolve_before(address, timeout, deadline)
+    for index, (family, socktype, proto, _, peer) in enumerate(peers):
         sock = None
         try:
             with operation_timeout(timeout, deadline) as allowed:
+                # One stalled IP must leave time for the other DNS answers during HEAD.
+                if probe:
+                    allowed /= len(peers) - index
                 sock = socket.socket(family, socktype, proto)
                 if source_address:
                     sock.bind(source_address)
@@ -233,14 +278,14 @@ class TelegramHTTPSConnection(HTTPSConnection):
         if self.routes:
             self.routes.peer = self.sock.getpeername()[0]
 
-    def connect_to(self, peer=None):
+    def connect_to(self, peer=None, *, probe=False):
         # This calls only TCP and TLS, before http.client writes any HTTP bytes.
         # Keep the original host for SNI and certificate verification.
         def open_socket(address, timeout, source_address):
             if peer is not None:
                 address = (peer, address[1])
                 timeout = min(timeout, FALLBACK_CONNECT_TIMEOUT)
-            return connect_before(address, timeout, source_address, self.deadline)
+            return connect_before(address, timeout, source_address, self.deadline, probe=probe)
 
         self._create_connection = open_socket
         try:
