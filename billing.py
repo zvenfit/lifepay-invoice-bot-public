@@ -371,25 +371,10 @@ class Billing:
                 response = self.provider.create(payload, attempt)
             except (OSError, ValueError):
                 return  # The precommitted attempt already requires reconciliation.
-            if not isinstance(response, dict) or type(response.get("code")) is not int or response["code"] != 0:
+            result = issued_bill(response, order["amount"], created, self.clock())
+            if not result:
                 return
-            data = response.get("data")
-            if not isinstance(data, dict) or type(data.get("number")) not in (int, str):
-                return
-            number = str(data["number"])
-            if not number.strip() or len(number) > 64:
-                return
-            url = data.get("paymentUrlWeb") or data.get("paymentUrl") or None
-            conflict = (data.get("method", "sbp") != "sbp"
-                        or ("amount" in data and not matches_amount(data["amount"], order["amount"])))
-            if conflict:
-                url = None
-                logging.warning("LIFE PAY вернул параметры, отличающиеся от запроса")
-            issued = data.get("created")
-            if not valid_timestamp(issued) or not created - 30 <= issued <= self.clock() + 30:
-                issued = None
-            interval = data.get("interval")
-            delay = interval if type(interval) is int and 0 < interval <= 86400 else 0
+            number, url, issued, delay, conflict = result
             with connection(self.path, write=True) as db:
                 # A number already owned by another attempt cannot be assigned here.
                 db.execute("""UPDATE attempts SET number=?,url=?,state=?,issued_at=?,delay=?,next_poll=?,contract_conflict=? WHERE id=?
@@ -440,49 +425,8 @@ class Billing:
                 continue
             if provider_answered is None:
                 provider_answered = False
-            code = None
-            conflicts = item["status_conflicts"]
-            try:
-                result = self.provider.status(item["number"])
-                if not isinstance(result, dict):
-                    raise ValueError("Некорректный ответ о статусе счёта")
-                code = result.get("status")
-                if type(code) is not int or not 0 <= code <= 2**31-1:
-                    raise ValueError("Некорректный статус счёта")
-                # A later omitted field cannot clear earlier contradictory evidence.
-                if result.get("number") != item["number"]:
-                    conflicts |= 1
-                    raise ValueError("Ответ относится к другому счёту")
-                if result.get("number_explicit", True):
-                    conflicts &= ~1
-                if conflicts & 1:
-                    raise ValueError("Номер в ответе требует сверки")
-                checks = (
-                    (2, "type" in result, result.get("type") == "payment"),
-                    (4, "amount" in result, matches_amount(result.get("amount"), item["amount"])),
-                )
-                for bit, explicit, matches in checks:
-                    if explicit:
-                        conflicts = conflicts & ~bit if matches else conflicts | bit
-                if conflicts:
-                    raise ValueError("Ответ не соответствует счёту")
-                provider_answered = True
-                state = {0:"waiting", 15:"waiting", 10:"paid", 20:"failed", 30:"canceled"}.get(code,"unknown")
-                interval = result.get("interval")
-                delay = interval if type(interval) is int and 0 < interval <= 86400 else max(item["delay"], 5)
-                if state == "waiting" and (not item["url"] or self.clock() >= item["expires"]):
-                    state = "review"
-            except (ValueError, OSError):
-                delay = max(item["delay"], min(300, max(4, item["delay"] * 2)))
-                state, code = "review", None
-                if not self.is_demo:
-                    logging.warning("Не удалось проверить статус счёта в LIFE PAY")
-            historical = code in (20, 30) or self.clock() >= item["expires"]
-            if not item["active"] or (not self.is_demo and historical):
-                # Keep checking for late confirmations after restarts, without
-                # spending active-checkout capacity on historical attempts.
-                delay = max(delay, min(3600, max(300, item["delay"] * 2)))
-            finished = self.clock()
+            state, code, conflicts, delay, finished, answered = self.observe(item)
+            provider_answered = provider_answered or answered
             with connection(self.path, write=True) as db:
                 # An obsolete poll cannot undo a newer observation. Authenticated
                 # payment confirmation remains authoritative even if a lease lapsed.
@@ -495,6 +439,53 @@ class Billing:
                      delay, finished if state == "paid" and self.transaction_history else finished + delay,
                      state, conflicts, item["id"], lease, state))
         return provider_answered
+
+    def observe(self, item):
+        answered = False
+        code = None
+        conflicts = item["status_conflicts"]
+        try:
+            result = self.provider.status(item["number"])
+            if not isinstance(result, dict):
+                raise ValueError("Некорректный ответ о статусе счёта")
+            code = result.get("status")
+            if type(code) is not int or not 0 <= code <= 2**31-1:
+                raise ValueError("Некорректный статус счёта")
+            # A later omitted field cannot clear earlier contradictory evidence.
+            if result.get("number") != item["number"]:
+                conflicts |= 1
+                raise ValueError("Ответ относится к другому счёту")
+            if result.get("number_explicit", True):
+                conflicts &= ~1
+            if conflicts & 1:
+                raise ValueError("Номер в ответе требует сверки")
+            checks = (
+                (2, "type" in result, result.get("type") == "payment"),
+                (4, "amount" in result, matches_amount(result.get("amount"), item["amount"])),
+            )
+            for bit, explicit, matches in checks:
+                if explicit:
+                    conflicts = conflicts & ~bit if matches else conflicts | bit
+            if conflicts:
+                raise ValueError("Ответ не соответствует счёту")
+            answered = True
+            state = {0:"waiting", 15:"waiting", 10:"paid", 20:"failed", 30:"canceled"}.get(code,"unknown")
+            interval = result.get("interval")
+            delay = interval if type(interval) is int and 0 < interval <= 86400 else max(item["delay"], 5)
+            if state == "waiting" and (not item["url"] or self.clock() >= item["expires"]):
+                state = "review"
+        except (ValueError, OSError):
+            delay = max(item["delay"], min(300, max(4, item["delay"] * 2)))
+            state, code = "review", None
+            if not self.is_demo:
+                logging.warning("Не удалось проверить статус счёта в LIFE PAY")
+        historical = code in (20, 30) or self.clock() >= item["expires"]
+        if not item["active"] or (not self.is_demo and historical):
+            # Keep checking for late confirmations after restarts, without
+            # spending active-checkout capacity on historical attempts.
+            delay = max(delay, min(3600, max(300, item["delay"] * 2)))
+        finished = self.clock()
+        return state, code, conflicts, delay, finished, answered
 
     def sync(self, *, stop_requested=None):
         provider_answered = self.poll(stop_requested=stop_requested)
@@ -513,8 +504,18 @@ class Billing:
                 return
             lease = now + 60
             db.execute("UPDATE attempts SET next_poll=? WHERE id=?", (lease, bill["id"]))
+        page = self.history_page(bill)
+        if page is None:
+            return
+        paid, day, offset, retry = page
+        with connection(self.path, write=True) as db:
+            db.execute("""UPDATE attempts SET paid_at=?,history_day=?,history_offset=?,next_poll=?
+                WHERE id=? AND state='paid' AND paid_at IS NULL AND next_poll=?""",
+                (paid, day, offset, retry, bill["id"], lease))
+
+    def history_page(self, bill):
         lower = bill["issued_at"] or bill["created_at"]
-        upper = bill["confirmed_at"] or int(now)
+        upper = bill["confirmed_at"] or int(self.clock())
         if lower and lower > upper:
             return
         # LIFE PAY's day filter is UTC. With no lower bound, page the unfiltered journal.
@@ -548,10 +549,7 @@ class Billing:
         else:
             # The transaction can appear after the bill status changes.
             day, offset, retry = None, 0, self.clock() + 60
-        with connection(self.path, write=True) as db:
-            db.execute("""UPDATE attempts SET paid_at=?,history_day=?,history_offset=?,next_poll=?
-                WHERE id=? AND state='paid' AND paid_at IS NULL AND next_poll=?""",
-                (paid, day, offset, retry, bill["id"], lease))
+        return paid, day, offset, retry
 
     def record_sim_notification(self, event):
         # Only the local provider emits trusted events here. The pilot has no inbound receiver.
@@ -735,18 +733,46 @@ class Billing:
                 ORDER BY COALESCE(issue_date, paid_at, confirmed_at) DESC, id DESC
                 LIMIT :limit OFFSET :offset""",
                 {**params, "limit":REPORT_PAGE_SIZE, "offset":page*REPORT_PAGE_SIZE}).fetchall()
-        month_name = f"{MONTHS[m-1]} {year}"
-        total = rubles(total_kopecks)
-        if summary["undated"] or summary["disputed"]:
-            header = f"{month_name} · Сверенная сумма по ссылкам {self.staff.trainer_report_name} — {total}. Итог неполный."
-            if summary["undated"]:
-                header += f" Оплат с неуточнённым месяцем: {summary['undated']}."
-            if summary["disputed"]:
-                header += f" Спорных попыток: {summary['disputed']}."
-        else:
-            header = f"{month_name} · Оплачено по ссылкам {self.staff.trainer_report_name} — {total}"
-        return {"summary":header, "lines":[report_row(row, params["now"], year) for row in rows],
-                "count":n, "page":page, "pages":pages}
+        return format_report(self.staff, year, m, params["now"], total_kopecks, summary, rows, page, pages)
+
+
+def format_report(staff, year, m, now, total_kopecks, summary, rows, page, pages):
+    n = summary["n"]
+    month_name = f"{MONTHS[m-1]} {year}"
+    total = rubles(total_kopecks)
+    if summary["undated"] or summary["disputed"]:
+        header = f"{month_name} · Сверенная сумма по ссылкам {staff.trainer_report_name} — {total}. Итог неполный."
+        if summary["undated"]:
+            header += f" Оплат с неуточнённым месяцем: {summary['undated']}."
+        if summary["disputed"]:
+            header += f" Спорных попыток: {summary['disputed']}."
+    else:
+        header = f"{month_name} · Оплачено по ссылкам {staff.trainer_report_name} — {total}"
+    return {"summary":header, "lines":[report_row(row, now, year) for row in rows],
+            "count":n, "page":page, "pages":pages}
+
+
+def issued_bill(response, amount, created, now):
+    if not isinstance(response, dict) or type(response.get("code")) is not int or response["code"] != 0:
+        return
+    data = response.get("data")
+    if not isinstance(data, dict) or type(data.get("number")) not in (int, str):
+        return
+    number = str(data["number"])
+    if not number.strip() or len(number) > 64:
+        return
+    url = data.get("paymentUrlWeb") or data.get("paymentUrl") or None
+    conflict = (data.get("method", "sbp") != "sbp"
+                or ("amount" in data and not matches_amount(data["amount"], amount)))
+    if conflict:
+        url = None
+        logging.warning("LIFE PAY вернул параметры, отличающиеся от запроса")
+    issued = data.get("created")
+    if not valid_timestamp(issued) or not created - 30 <= issued <= now + 30:
+        issued = None
+    interval = data.get("interval")
+    delay = interval if type(interval) is int and 0 < interval <= 86400 else 0
+    return number, url, issued, delay, conflict
 
 
 def month_bounds(month):

@@ -165,6 +165,8 @@ class Chat:
                 if action != "price" or type(variant) is not str or variant not in self.b.prices:
                     return self.choices(actor, order_id, "" if action=="choices" else "Выберите сумму кнопкой")
                 self.b.choose(actor,order_id,p["variant"],p.get("note",""))
+            if action == "open" and p.get("refresh") and hasattr(self.b, "refresh"):
+                self.b.refresh(actor, order, attempts, need_id(p["refresh"]))
             if action == "simulate_paid":
                 self.b.simulate_payment(actor, order_id, p.get("number"))
             if action == "confirm":
@@ -179,7 +181,11 @@ class Chat:
                     raise Denied("Сверка даты недоступна для этого счёта")
                 self.b.reconcile_payment(actor, paid["number"], p.get("amount"), p.get("paid_at"))
             if action in ("manual_receipt","mock_email"):
-                self.admin_action(order_id,action,p)
+                if action == "manual_receipt" and hasattr(self.b, "manual_receipt"):
+                    self.b.manual_receipt(actor, order_id, need_id(p.get("attempt_id")),
+                                          p.get("previous_receipt"), p.get("result"))
+                else:
+                    self.admin_action(order_id,action,p)
                 if action == "manual_receipt":
                     paid_attempt_id = p.get("attempt_id")
             if action == "open" and order["amount"] is None:
@@ -396,7 +402,7 @@ class Chat:
             if can_copy:
                 options.append(button("Скопировать ссылку","copy",ref,copy=True))
             if a and state != "paid":
-                options.append(button("Обновить статус","open",ref))
+                options.append(button("Обновить статус", "open", {**ref, "refresh": a["id"]}))
         if actor == self.b.staff.admin and a:
             if self.b.rehearsal and admin_link:
                 options.append(button("Имитировать оплату", "simulate_paid", {**ref, "number": a["number"]}))

@@ -1,0 +1,332 @@
+"""Order and payment records used inside one YDB transaction. No network effects."""
+from collections import Counter
+from datetime import datetime
+
+from billing import (Billing, Denied, ORDER_PAGE_SIZE, REPORT_PAGE_SIZE, format_report, month_bounds,
+                     api_amount, issued_bill, matches_amount, valid_invoice_description, zoned_timestamp)
+from simulator import MOSCOW
+from invoice_store import key
+from cloud_state import StateUnavailable
+
+
+def sequence(number):
+    return f"{number:020d}"
+
+
+def month_of(stamp):
+    return datetime.fromtimestamp(stamp, MOSCOW).strftime("%Y-%m")
+
+
+def schedule_key(attempt):
+    return f"{int(attempt['next_poll'] * 1000000):020d}:{sequence(attempt['id'])}"
+
+
+def queue(attempt):
+    if not attempt["number"] or attempt["contract_conflict"]:
+        return None
+    if attempt["state"] != "paid":
+        return "status"
+    if attempt["paid_at"] is None and attempt["code"] == 10:
+        return "history"
+
+
+def periods(a):
+    issue = a["issued_at"] or a["created_at"]
+    result = {month_of(issue)} if issue else set()
+    if a["state"] == "paid" and a["paid_at"]:
+        result.add(month_of(a["paid_at"]))
+    if (not issue or (a["state"] == "paid" and not a["paid_at"]) or
+            (a["active"] and a["state"] in ("review", "unknown") and a["code"] not in (0, 15))):
+        result.add("unresolved")
+    return result
+
+
+def page_bounds(page, count, size):
+    if type(page) is not int or page < 0:
+        raise ValueError("Некорректная страница")
+    pages = max(1, (count + size - 1) // size)
+    page = min(page, pages - 1)
+    return page, pages, slice(page * size, (page + 1) * size)
+
+
+class RowBilling:
+    browser_demo = is_demo = rehearsal = False
+    require_issuance = Billing.require_issuance
+    can_issue_order = Billing.can_issue_order
+
+    def __init__(self, unit, config, clock):
+        self.db, self.staff, self.clock = unit, config.staff, clock
+        self.approved_issue = config.approved_issue
+        self.issuance_paused = config.issuance_paused
+        self.prices = {f"rubles-{n}": n * 100 for n in config.invoice.prices_rubles}
+        self.description, self.ttl = config.invoice.description, config.ttl
+        self.effect = None
+
+    def issuer_status(self, actor):
+        row = self.db.get("access", "issuers", actor)
+        return bool(row["enabled"]) if row else None
+
+    def require_issuer(self, actor):
+        if not self.issuer_status(actor):
+            raise Denied("Выставление ссылок отключено")
+
+    def issuer_snapshot(self):
+        rows = self.db.scan("access", "issuers")
+        return {int(i): bool(r["enabled"]) for i, r in rows}, sum(r["revision"] for _, r in rows)
+
+    def set_issuer(self, actor, user_id, enabled, expected_revision):
+        if actor != self.staff.owner:
+            raise Denied("Доступом управляет владелец")
+        if type(user_id) is not int or not 0 < user_id < 2**52 or type(enabled) is not bool:
+            raise ValueError("Проверьте Telegram ID")
+        if type(expected_revision) is not int or expected_revision != self.issuer_snapshot()[1]:
+            raise ValueError("Права изменились")
+        row = self.db.get("access", "issuers", user_id)
+        if not row or bool(row["enabled"]) != enabled:
+            self.db.put("access", "issuers", user_id,
+                        {"enabled": enabled, "revision": 1 if not row else row["revision"] + 1})
+
+    def monthly_report(self, month, page=0):
+        start, end = month_bounds(month)
+        now = self.clock()
+        rows = dict(self.db.scan("reports", month))
+        rows.update(self.db.scan("reports", "unresolved"))
+        listed = []
+        for a in rows.values():
+            issue = a["issued_at"] or a["created_at"]
+            paid, confirmed = a["paid_at"], a["confirmed_at"]
+            settled = a["state"] == "paid"
+            counted = settled and (start <= paid < end if paid is not None else
+                                   issue is not None and confirmed is not None and start <= issue <= confirmed < end)
+            undated = settled and paid is None and not counted and (
+                (issue is not None and confirmed is not None and confirmed < issue)
+                or ((confirmed is None or confirmed >= start) and (issue is None or issue < end)))
+            disputed = (a["active"] and a["state"] in ("review", "unknown") and a["code"] not in (0, 15)
+                        and now >= start and (issue is None or issue < end))
+            if (counted or undated or disputed or (issue is not None and start <= issue < end)
+                    or (not issue and not paid and not confirmed and now >= start)):
+                listed.append(dict(a, counted=counted, undated=undated, disputed=disputed))
+        listed.sort(key=lambda r: (r["issued_at"] or r["created_at"] or r["paid_at"] or
+                                    r["confirmed_at"] or 0, r["id"]), reverse=True)
+        counts = Counter(a["order_id"] for a in listed)
+        page, pages, window = page_bounds(page, len(listed), REPORT_PAGE_SIZE)
+        summary = {"n": len(listed), "undated": sum(a["undated"] for a in listed),
+                   "disputed": sum(a["disputed"] for a in listed)}
+        return format_report(self.staff, *map(int, month.split("-")), now,
+                             sum(a["amount"] for a in listed if a["counted"]), summary,
+                             [dict(a, attempts_in_list=counts[a["order_id"]]) for a in listed[window]], page, pages)
+
+    def counter(self, name):
+        value = self.db.get("control", "counter", name)
+        if type(value) is not int or not 0 <= value < 2**63 - 1:
+            raise StateUnavailable("Не подтверждена последовательность номеров")
+        return value
+
+    def allocate(self, name):
+        value = self.counter(name) + 1
+        self.db.put("control", "counter", name, value)
+        return value
+
+    def draft(self, trainer, request_key=None):
+        self.require_issuance()
+        self.require_issuer(trainer)
+        return self.new_order(trainer, request_key=request_key)
+
+    def approved_order(self, trainer, reference):
+        approval = self.approved_issue
+        self.require_issuer(trainer)
+        if not approval or (trainer, reference) != (approval.issuer_id, approval.reference):
+            raise Denied("Выдача не согласована")
+        return self.new_order(trainer, approval=approval)
+
+    def new_order(self, trainer, *, request_key=None, approval=None):
+        ref = approval.reference if approval else None
+        index = key("refs", "approval" if approval else f"draft:{trainer}", ref or request_key)
+        existing = self.db.get(*index) if ref or request_key else None
+        if existing:
+            order, _ = self.details(trainer, existing)
+            if not self.can_issue_order(trainer, order):
+                raise Denied("Условия изменились")
+            return existing
+        if approval and approval.is_expired(self.clock()):
+            raise Denied("Срок согласования истёк")
+        oid = self.allocate("order")
+        if self.db.get("orders", "id", oid) is not None:
+            raise StateUnavailable("Номер заказа уже занят")
+        self.save_order(dict(id=oid, trainer=trainer, amount=approval.amount if approval else None,
+                             description=self.description, note="", request_key=request_key,
+                             drafted_at=int(self.clock()), approval_ref=ref))
+        if ref or request_key:
+            self.db.put(*index, oid)
+        return oid
+
+    def choose(self, trainer, oid, variant, note):
+        self.require_issuance()
+        self.require_issuer(trainer)
+        order, _ = self.details(trainer, oid)
+        if (order["trainer"] != trainer or order["approval_ref"] or not isinstance(note, str)
+                or len(note) > 80 or order["amount"] not in (None, self.prices[variant])):
+            raise Denied("Нельзя менять этот заказ")
+        if order["amount"] is None:
+            self.save_order(dict(order, amount=self.prices[variant], note=note.strip()))
+
+    def details(self, actor, order_id):
+        order = self.db.get("orders", "id", order_id)
+        if order is None or actor not in (order["trainer"], self.staff.admin):
+            raise Denied("Нет доступа к заказу")
+        attempts = [a for _, a in self.db.scan("attempts", order_id)]
+        return order, attempts[::-1]
+
+    def save_order(self, order):
+        oid = order["id"]
+        self.db.put("orders", "id", oid, order)
+        if order["amount"] is None:
+            return
+        _, history = self.details(order["trainer"], oid)
+        latest = next((a for a in history if a["state"] == "paid"),
+                      next((a for a in history if a["active"]), {}))
+        brief = {name: latest.get(name) for name in ("state", "code", "expires", "issued_at", "created_at", "paid_at", "number")}
+        brief.update({k: order[k] for k in ("id", "amount", "note", "trainer", "drafted_at")})
+        for owner in ("all", order["trainer"]):
+            self.db.put("orders", owner, sequence(2**63 - oid), brief)
+
+    def orders(self, actor, *, limit=None):
+        owner = "all" if actor == self.staff.admin else actor
+        return [r for _, r in self.db.scan("orders", owner, limit=limit)]
+
+    def order_page(self, actor, month=None, page=0):
+        rows = self.orders(actor)
+        if month is not None:
+            start, end = month_bounds(month)
+            rows = [r for r in rows if start <= (r["issued_at"] or r["created_at"] or r["drafted_at"] or 0) < end]
+        page, pages, window = page_bounds(page, len(rows), ORDER_PAGE_SIZE)
+        return dict(rows=rows[window], page=page, pages=pages, count=len(rows))
+
+    def save_attempt(self, order, a):
+        idx = sequence(a["id"])
+        old = self.db.get("attempts", order["id"], idx)
+        if old:
+            if queue(old):
+                self.db.delete("schedule", queue(old), schedule_key(old))
+            if order["trainer"] == self.staff.trainer:
+                for bucket in periods(old):
+                    self.db.delete("reports", bucket, idx)
+        if a["number"]:
+            other = self.db.get("refs", "number", a["number"])
+            if other and other != [order["id"], a["id"]]:
+                raise StateUnavailable("Повтор номера провайдера")
+            self.db.put("refs", "number", a["number"], [order["id"], a["id"]])
+        self.db.put("attempts", order["id"], idx, a)
+        if queue(a):
+            self.db.put("schedule", queue(a), schedule_key(a), [order["id"], a["id"]])
+        if order["trainer"] == self.staff.trainer and (a["number"] or a["active"] or a["state"] == "paid"):
+            summary = {k: a[k] for k in ("order_id", "id", "number", "state", "code", "active", "created_at",
+                                          "issued_at", "paid_at", "confirmed_at", "expires")}
+            for bucket in periods(a):
+                self.db.put("reports", bucket, idx, dict(summary, amount=order["amount"]))
+        self.save_order(order)
+
+    def confirm(self, actor, oid, generation=0):
+        self.require_issuer(actor)
+        order, history = self.details(actor, oid)
+        if not self.can_issue_order(actor, order) or not valid_invoice_description(order["description"]):
+            raise Denied("Недоступная выдача")
+        if not order["amount"] or any(a["active"] or a["state"] == "paid" for a in history):
+            return
+        if (history and order["approval_ref"]) or generation != (history[0]["id"] if history else 0):
+            return
+        created = int(self.clock())
+        if order["approval_ref"] and self.approved_issue.is_expired(created):
+            raise Denied("Срок истёк")
+        aid = self.allocate("attempt")
+        if history and history[0]["id"] >= aid:
+            raise StateUnavailable("Номер попытки уже занят")
+        a = dict(id=aid, order_id=oid, active=1, number=None, url=None, state="review", code=None,
+                 paid_at=None, created_at=created, issued_at=None, confirmed_at=None, notice_paid_at=None,
+                 next_poll=0, delay=0, expires=created + self.ttl * 60, receipt="pending", delivery="manual",
+                 history_day=None, history_offset=None, contract_conflict=0, status_conflicts=0,
+                 receipt_document=None, receipt_signature=None, approval_ref=order["approval_ref"])
+        self.save_attempt(order, a)
+        self.effect = {"kind": "create", "order_id": oid, "attempt": aid,
+                       "payload": {"method": "sbp", "amount": api_amount(order["amount"]),
+                                   "description": order["description"], "ttl": self.ttl, "send_sms": False}}
+
+    def created(self, actor, effect, response):
+        order, history = self.details(actor, effect["order_id"])
+        a = next(a for a in history if a["id"] == effect["attempt"])
+        result = issued_bill(response, order["amount"], a["created_at"], self.clock())
+        if result is None or a["number"] or self.db.get("refs", "number", result[0]):
+            return
+        number, url, issued, delay, conflict = result
+        a.update(number=number, url=url, issued_at=issued, delay=delay, state="waiting" if url else "review",
+                 next_poll=self.clock() + delay, contract_conflict=int(conflict))
+        self.save_attempt(order, a)
+
+    def refresh(self, actor, order, attempts, attempt_id):
+        self.require_issuer(actor)
+        if actor != order["trainer"]:
+            raise Denied("Доступ к счёту закрыт")
+        if any(a["active"] and a["id"] == attempt_id for a in attempts):
+            self.effect = self.claim_poll("status", order["id"], attempt_id)
+
+    def claim_poll(self, kind, oid, aid):
+        a = self.db.get("attempts", oid, sequence(aid))
+        now = self.clock()
+        if not a or queue(a) != kind or a["next_poll"] > now:
+            return
+        order = self.db.get("orders", "id", oid)
+        self.db.delete("schedule", kind, schedule_key(a))
+        a["next_poll"] = now + 65
+        self.db.put("schedule", kind, schedule_key(a), [oid, aid])
+        self.db.put("attempts", oid, sequence(aid), a)
+        return dict(kind=kind, attempt=aid, order_id=oid, row=dict(a, amount=order["amount"]))
+
+    def finish_poll(self, effect, result, history):
+        oid, aid = effect["order_id"], effect["attempt"]
+        a = self.db.get("attempts", oid, sequence(aid))
+        if not a or queue(a) != effect["kind"] or a["next_poll"] != effect["row"]["next_poll"]:
+            return
+        if effect["kind"] == "history":
+            if result is None:
+                return
+            paid, day, offset, retry = result
+            a.update(paid_at=paid, history_day=day, history_offset=offset, next_poll=retry)
+        else:
+            state, code, conflicts, delay, finished, _ = result
+            a.update(state=state, code=code, status_conflicts=conflicts, delay=delay, next_poll=finished + delay)
+            if state == "paid":
+                a.update(paid_at=a["notice_paid_at"], confirmed_at=int(finished))
+                if history:
+                    a["next_poll"] = finished
+                if a["receipt_document"] is not None:
+                    a["receipt"] = "printed"
+        self.save_attempt(self.db.get("orders", "id", oid), a)
+
+    def manual_receipt(self, actor, oid, aid, previous, result):
+        if actor != self.staff.admin:
+            raise Denied("Сверка доступна администратору")
+        order, history = self.details(actor, oid)
+        a = next((a for a in history if a["id"] == aid and a["state"] == "paid"), None)
+        if not a or a["receipt"] != previous or result not in ("manual_ok", "problem"):
+            raise ValueError("Откройте счёт для сверки снова")
+        self.save_attempt(order, dict(a, receipt=result))
+
+    def reconcile_payment(self, actor, number, amount, paid_at):
+        if actor != self.staff.admin:
+            raise Denied("Дату операции сверяет администратор")
+        ref = self.db.get("refs", "number", number)
+        stamp = zoned_timestamp(paid_at)
+        if not ref or stamp is None:
+            raise ValueError("Проверьте номер и дату с часовым поясом")
+        order, history = self.details(actor, ref[0])
+        a = next((a for a in history if a["id"] == ref[1]), None)
+        if (not a or a["state"] != "paid" or a["code"] != 10 or a["paid_at"] is not None
+                or a["number"] != number or not matches_amount(amount, order["amount"])):
+            raise ValueError("Проверьте данные операции")
+        upper = a["confirmed_at"] or self.clock()
+        lower = a["issued_at"] or a["created_at"]
+        if lower and lower > upper:
+            lower = a["created_at"]
+        if stamp > upper or (lower and stamp < lower):
+            raise ValueError("Дата выходит за период оплаты")
+        self.save_attempt(order, dict(a, paid_at=stamp))

@@ -1,0 +1,451 @@
+"""Direct YDB runtime. Transactions return instructions, never call either external API."""
+from copy import deepcopy
+import logging
+from hashlib import sha256
+import os
+from pathlib import Path
+import secrets
+import time
+
+from billing import Billing, Denied
+from chat import Chat, CONFIRM_LABEL
+from cloud_state import StateBusy, StateUnavailable, retry_state_change, state_time_remaining
+from invoice_billing import RowBilling, sequence
+from invoice_store import TABLES, key
+from pilot import Config, account_fingerprint
+from telegram_bot import (TelegramBot, BUTTON_TTL, FORM_TTL, UPDATE_RETENTION, ONE_SHOT, CONFIRM_ACTIONS,
+                          PRICE_FORM_ACTIONS, STALE_BUTTON_HINT, CARD_BUTTONS, CARD_VERSION, price_buttons,
+                          private_event, update_number)
+from telegram_timing import telegram_request
+from telegram_transport import TelegramAPIError, TelegramNotSent
+
+CONTROL = key("control", "runtime")
+
+
+def mode(config):
+    return "one-time" if config.approved_issue else "paused" if config.issuance_paused else "open"
+
+
+class Dialogue(TelegramBot):
+    """Reuse the screens and input validation, store forms and buttons by chat and token."""
+    def __init__(self, billing, api):
+        self.chat, self.api, self.bot_id, self.clock = Chat(billing), api, api.bot_id, billing.clock
+
+    def render_button(self, db, actor, option, now, digest):
+        token = "z" + secrets.token_urlsafe(18)
+        spec = self.button_spec(option, digest)
+        db.put("buttons", actor, token, {"spec": spec, "expires_at": now + BUTTON_TTL})
+        return {"text": option["label"][:80], "callback_data": token}
+
+    def clear_form(self, db, actor):
+        db.delete("forms", actor, "")
+
+    def get_form(self, db, actor):
+        row = db.get("forms", actor)
+        return row["form"] if row and row["expires_at"] > self.clock() else None
+
+    def save_form(self, db, actor, form, now):
+        db.put("forms", actor, "", {"form": form, "expires_at": now + FORM_TTL})
+
+    def cancel_buttons(self, db, actor):
+        for token, button in db.scan("buttons", actor):
+            if button["spec"]["action"] in ("new", "approved_issue", "choices", *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS):
+                db.delete("buttons", actor, token)
+
+
+class Runtime:
+    def __init__(self, store, config, api, provider, login, release, clock, deadline):
+        self.store, self.config, self.api, self.provider = store, config, api, provider
+        self.clock, self.deadline, self.release = clock, deadline, release
+        self.login = login
+        self.binding = [account_fingerprint(login, api.bot_id), config.staff.trainer]
+        self.owner = secrets.token_hex(16)
+
+    def check(self, db, *, live=True):
+        control = db.get(*CONTROL)
+        if not control or control["binding"] != self.binding or control["schema"] != 1:
+            raise StateUnavailable("Не подтверждена привязка рабочей базы")
+        if live and (control["active"] != self.release or control["mode"] != mode(self.config)):
+            raise StateUnavailable("Версия не активна")
+        approval = self.config.approved_issue
+        if live and approval and db.get("approvals", "ref", approval.reference) != [
+                approval.issuer_id, approval.amount, approval.deadline]:
+            raise StateUnavailable("Нет подтверждения согласования")
+        return control
+
+    def transaction(self, fn, *, finishing=False):
+        def apply(db):
+            result = fn(db)
+            if db.changes and CONTROL not in db.changes:
+                control = db.get(*CONTROL)
+                if control and control.get("rollback"):
+                    db.put(*CONTROL, dict(control, rollback=False))
+            return result
+        return self.store.transact(apply, self.deadline + (17 if finishing else 0))
+
+    def initial_control(self):
+        return {"binding": self.binding, "schema": 1, "active": self.release, "mode": "paused",
+                "generation": secrets.token_hex(16)}
+
+    def initialize(self, db):
+        if db.get(*CONTROL):
+            self.verify(db)
+            return
+        if db.read_legacy() is not None or not db.empty():
+            raise StateUnavailable("Требуется перенос существующей базы")
+        from invoice_migration import fence
+        db.legacy = fence(b"")
+        db.put(*CONTROL, self.initial_control())
+        for name in ("order", "attempt"):
+            db.put("control", "counter", name, 0)
+        db.put("access", "issuers", self.config.staff.trainer, {"enabled": True, "revision": 0})
+
+    def verify(self, db):
+        # Validate all table bindings before routing traffic. No scans or archive reads.
+        db.prefetch(CONTROL, key("access", "issuers", self.config.staff.trainer),
+                    key("control", "counter", "order"), key("control", "counter", "attempt"),
+                    *(key(table, "health") for table in TABLES if table not in ("control", "access")))
+        control = self.check(db, live=False)
+        b = RowBilling(db, self.config, self.clock)
+        b.counter("order")
+        b.counter("attempt")
+        if b.issuer_status(self.config.staff.trainer) is None:
+            raise StateUnavailable("Утрачена запись прав")
+        approval = self.config.approved_issue
+        if approval:
+            terms = [approval.issuer_id, approval.amount, approval.deadline]
+            bound = db.get("approvals", "ref", approval.reference)
+            if approval.is_expired(self.clock()) or not b.issuer_status(approval.issuer_id):
+                raise StateUnavailable("Согласование недоступно")
+            if bound is None and not db.get("refs", "approval", approval.reference):
+                db.put("approvals", "ref", approval.reference, terms)
+            elif bound != terms:
+                raise StateUnavailable("Условия расходятся с согласованием")
+        return control
+
+    def activate(self, db, previous, generation):
+        control = self.verify(db)
+        if control["active"] == self.release:
+            self.check(db)
+            return
+        if previous != control["active"] or generation != control["generation"]:
+            raise StateUnavailable("Изменилась активная версия")
+        if control["mode"] != "paused" and mode(self.config) != "paused":
+            raise StateUnavailable("Сначала переведите выдачу на паузу")
+        for _, flight in db.scan("control", "chat"):
+            if flight["until"] > self.clock():
+                raise StateBusy("Дождитесь завершения обработки чатов")
+        db.put(*CONTROL, dict(control, active=self.release, mode=mode(self.config),
+                              generation=secrets.token_hex(16), rollback=False))
+
+    is_demo = False
+
+    def poll(self, effect):
+        state_time_remaining(self.deadline)
+        read = Billing.observe if effect["kind"] == "status" else Billing.history_page
+        result = read(self, effect["row"])
+        def complete(db):
+            self.check(db)
+            b = RowBilling(db, self.config, self.clock)
+            b.finish_poll(effect, result, self.config.transaction_history)
+        self.transaction(complete, finishing=True)
+        return result[-1] if effect["kind"] == "status" else None
+
+    def timer(self):
+        answers = []
+        for kind, count in (("status", 100), ("history", 1)):
+            if (kind == "history" and not self.config.transaction_history) or time.monotonic() >= self.deadline:
+                break
+            def due(db):
+                self.check(db)
+                high = sequence(int(self.clock() * 1000000) + 1)
+                return db.scan("schedule", kind, high=high, limit=count)
+            for _, (oid, aid) in self.transaction(due):
+                if time.monotonic() >= self.deadline:
+                    break
+                def claim(db):
+                    self.check(db)
+                    return RowBilling(db, self.config, self.clock).claim_poll(kind, oid, aid)
+                effect = self.transaction(claim)
+                if effect:
+                    answered = self.poll(effect)
+                    if answered is not None:
+                        answers.append(answered)
+        if answers and not any(answers):
+            raise StateUnavailable("LIFE PAY не вернул корректных статусов")
+
+    def perform(self, effect, actor, mid, update):
+        def authorize(db):
+            self.check(db)
+            b = RowBilling(db, self.config, self.clock)
+            order, history = b.details(actor, effect["order_id"])
+            return (b.issuer_status(actor) and b.can_issue_order(actor, order)
+                    and history[0]["id"] == effect["attempt"] and not history[0]["number"]
+                    and not (b.approved_issue and b.approved_issue.is_expired(self.clock())))
+        response = None
+        if effect["kind"] == "status":
+            self.poll(effect)
+        elif self.transaction(authorize):
+            state_time_remaining(self.deadline)
+            approval = self.config.approved_issue
+            if not approval or not approval.is_expired(self.clock()):
+                try:
+                    response = self.provider.create(effect["payload"], effect["attempt"])
+                except (ValueError, OSError):
+                    pass  # The committed review attempt remains authoritative.
+        def complete(db):
+            b = RowBilling(db, self.config, self.clock)
+            if effect["kind"] == "create":
+                b.created(actor, effect, response)
+            self.check(db)
+            record = db.get(*update)
+            payload = self.order_reply(Dialogue(b, self.api), db, actor, mid, record)
+            db.put(*update, dict(record, payload=payload))
+            return payload
+        return self.transaction(complete, finishing=True)
+
+    def telegram(self, event):
+        uid = update_number(event)
+        actor, mid, callback, token, message = private_event(event)
+        lock = key("control", "chat", actor)
+        update = key("events", "update", uid)
+        cursor = key("events", f"screen:{actor}", mid)
+        cb = key("events", "callback", callback)
+        button = key("buttons", actor, token)
+        def prepare(db):
+            now = self.clock()
+            keys = [CONTROL, lock, update, key("access", "issuers", actor)]
+            if callback:
+                keys.extend([cb, button, cursor])
+            db.prefetch(*keys)
+            self.check(db)
+            current = db.get(*lock)
+            if current and current["until"] > now:
+                raise StateBusy("Чат занят")
+            previous = db.get(*update)
+            if callback and not previous:
+                seen = db.get(*cb)
+                if seen:
+                    return None, False
+            if previous and (previous.get("actor") != actor or previous.get("callback") != callback
+                             or not previous.get("pending")):
+                return None, bool(previous.get("stale"))
+            b = RowBilling(db, self.config, self.clock)
+            bot = Dialogue(b, self.api)
+            expires = now + UPDATE_RETENTION
+            if previous:
+                if mid and (db.get(*cursor) or {}).get("uid") != uid:
+                    return None, False
+                record = previous
+                payload = record.get("payload")
+                if record.get("order"):
+                    payload = self.order_reply(bot, db, actor, mid, record)
+                elif payload:
+                    payload = self.recheck(bot, db, payload)
+            else:
+                button_row = db.get(*button) if callback else None
+                spec = button_row["spec"] if button_row and button_row["expires_at"] > now else None
+                stale = bool(callback and not spec)
+                result = None if stale else bot.dispatch(db, actor, message, spec, token, now)
+                if spec and spec["action"] in ONE_SHOT:
+                    db.delete(*button)
+                payload = None
+                if result and not b.effect:
+                    if price_buttons(result["buttons"]):
+                        bot.save_form(db, actor, {"action": "choose_amount", "order_id": result["order"]["id"]}, now)
+                    payload = bot.render(db, actor, mid, result, now)
+                record = {"actor": actor, "callback": callback, "stale": stale, "expires_at": expires}
+                if callback:
+                    db.put(*cb, {"uid": uid, "expires_at": expires})
+                if mid and (payload or b.effect):
+                    db.put(*cursor, {"uid": uid, "expires_at": expires})
+                if b.effect:
+                    record.update(order=b.effect["order_id"], issuing=b.effect["kind"] == "create")
+            record["pending"] = bool(payload or b.effect)
+            if payload:
+                record["payload"] = payload
+            db.put(*update, record)
+            if not record["pending"]:
+                return None, record["stale"]
+            db.put(*lock, {"owner": self.owner, "until": now + 65})
+            return (payload, b.effect), False
+
+        # Only admission is retried. The event, attempt and chat lock commit together.
+        work, stale = retry_state_change(lambda _: self.transaction(prepare), self.deadline,
+                                         retryable=lambda exc: isinstance(exc, StateBusy), acquiring=True)
+        try:
+            if work:
+                payload, effect = work
+                if effect:
+                    payload = self.perform(effect, actor, mid, update)
+                if payload:
+                    self.deliver(payload, actor, mid, update, lock)
+        finally:
+            if callback and time.monotonic() < self.deadline + 12:
+                ack = {"callback_query_id": callback}
+                if stale:
+                    ack["text"] = STALE_BUTTON_HINT
+                try:
+                    with telegram_request("answerCallbackQuery"):
+                        self.api.call("answerCallbackQuery", ack)
+                except Exception:
+                    logging.warning("Не удалось подтвердить нажатие")
+
+    def recheck(self, bot, db, payload):
+        gate, actor = payload.get("_gate"), payload["chat_id"]
+        try:
+            if payload.get("_admin") and actor != self.config.staff.admin:
+                raise Denied()
+            if gate:
+                action, params = gate
+                result = bot.screen_for(actor, action, params, None)
+                if action == "report" and bot.message_text(result) != payload["text"]:
+                    return bot.render(db, actor, payload["message_id"], result, self.clock())
+        except (Denied, ValueError):
+            return dict(payload, text="Действие сейчас недоступно. Откройте /start.",
+                        reply_markup={"inline_keyboard": []}, _gate=None, _offer_link=False)
+        return payload
+
+    def order_reply(self, bot, db, actor, mid, record):
+        result = bot.screen_for(actor, "open", {"order_id": record["order"]}, None)
+        if record.get("issuing"):
+            result["_offer_link"] = True
+        return bot.render(db, actor, mid, result, self.clock())
+
+    @staticmethod
+    def outgoing(saved):
+        return {k: deepcopy(v) for k, v in saved.items() if not k.startswith("_") and k != "message_id"}
+
+    def payment_card(self, db, saved):
+        actor, params = saved["chat_id"], saved["_gate"][1]
+        bot = Dialogue(RowBilling(db, self.config, self.clock), self.api)
+        payload = self.outgoing(saved)
+        try:
+            if saved.get("_admin") and actor != self.config.staff.admin:
+                raise Denied()
+            if saved.get("_offer_link"):
+                ready = bot.refresh_payment_card(payload, actor, params)
+            else:
+                current = bot.call_chat(actor, "open", params)
+                payload["text"] = bot.message_text(current)
+                ready = current.get("invoice_confirmation", False)
+        except (Denied, ValueError):
+            return dict(payload, text="Действие сейчас недоступно. Откройте /start.",
+                        reply_markup={"inline_keyboard": []}), []
+        digest = sha256(payload["text"].encode()).hexdigest()
+        keyboard, attested = [], []
+        for row in payload["reply_markup"]["inline_keyboard"]:
+            visible = []
+            for option in row:
+                if option["text"] in CARD_BUTTONS:
+                    token = option["callback_data"]
+                    button = db.get("buttons", actor, token)
+                    if (not button or button["spec"]["card_digest"] != digest or
+                            (option["text"] == CONFIRM_LABEL and not ready)):
+                        continue
+                    attested.append(token)
+                visible.append(option)
+            if visible:
+                keyboard.append(visible)
+        payload["reply_markup"]["inline_keyboard"] = keyboard
+        return payload, attested
+
+    def deliver(self, saved, actor, mid, update, lock):
+        card = saved.get("_gate") and saved["_gate"][0] == "open"
+
+        def owned(db):
+            if (db.get(*lock) or {}).get("owner") != self.owner:
+                raise StateUnavailable("Чат уже обрабатывается другим вызовом")
+
+        def prepare(db, *, send=False):
+            db.prefetch(CONTROL, lock, update, key("access", "issuers", actor))
+            self.check(db)
+            owned(db)
+            if send:
+                # A fallback send is a new effect. Build it from the original, link-free
+                # screen under the same authorization check as its durable claim.
+                db.put(*update, dict(db.get(*update), pending=False, payload=None))
+            if card:
+                return self.payment_card(db, saved)
+            checked = self.recheck(Dialogue(RowBilling(db, self.config, self.clock), self.api), db, saved)
+            return self.outgoing(checked), []
+
+        presented = []
+        delivered, sending, retry = False, False, True
+        try:
+            state_time_remaining(self.deadline)
+            if mid and card:
+                payload, presented = self.transaction(prepare)
+            else:
+                payload = self.outgoing(saved)
+            if mid:
+                try:
+                    with telegram_request("editMessageText"):
+                        self.api.call("editMessageText", dict(payload, message_id=mid))
+                    delivered = True
+                except TelegramAPIError as error:
+                    if error.not_modified:
+                        delivered = True
+                    elif error.code != 400:
+                        raise
+            if not delivered:
+                payload, presented = self.transaction(lambda db: prepare(db, send=True))
+                state_time_remaining(self.deadline)
+                sending, retry = True, False
+                with telegram_request("sendMessage"):
+                    self.api.call("sendMessage", payload)
+                delivered = True
+        except TelegramAPIError as error:
+            retry = (isinstance(error, TelegramNotSent) or error.code == 429 or
+                     (not sending and error.code not in (400, 403)))
+            if error.code not in (400, 403):
+                raise
+        finally:
+            def finish(db):
+                db.prefetch(lock, update, *(key("buttons", actor, t) for t in presented))
+                owned(db)
+                record = db.get(*update)
+                if delivered:
+                    for token in presented:
+                        button = db.get("buttons", actor, token)
+                        if button:
+                            button["spec"]["presented"] = CARD_VERSION
+                            db.put("buttons", actor, token, button)
+                record["pending"] = retry and not delivered
+                record["payload"] = saved if record["pending"] else None
+                db.put(*update, record)
+                db.delete(*lock)
+            self.transaction(finish, finishing=True)
+
+
+def run_event(event, store, settings, api, provider, login, release, *, clock=time.time, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + 38
+    config = Config.parse({**settings, "data_dir": "."}, Path("."))
+    config.require_invoice()
+    runtime = Runtime(store, config, api, provider, login, release, clock, deadline)
+    operation = event.get("operation")
+    result = {"ok": True, "operation": operation or ("timer" if event.get("messages") else "telegram"),
+              "release": os.environ.get("ZVENFIT_RELEASE_SHA", "local"), "storage": "rows-v1"}
+    if operation in ("initialize", "prepare", "migrate", "rollback"):
+        if mode(config) != "paused":
+            raise StateUnavailable("Перенос и инициализация требуют паузы")
+        if operation in ("initialize", "prepare"):
+            store.create_schema(deadline)
+        if operation == "initialize" and "snapshot" not in event:
+            runtime.transaction(runtime.initialize)
+        else:
+            from invoice_migration import migrate
+            runtime.transaction(lambda db: migrate(runtime, db, operation, event, CONTROL))
+    elif operation == "health":
+        control = runtime.transaction(runtime.verify)
+        result.update(generation=control["generation"], active=control["active"], active_mode=control["mode"])
+    elif operation == "activate":
+        runtime.transaction(lambda db: runtime.activate(db, event.get("previous"), event.get("generation")))
+    elif operation:
+        raise ValueError("Неизвестная операция")
+    elif event.get("messages"):
+        runtime.timer()
+    else:
+        runtime.telegram(event)
+    return result
