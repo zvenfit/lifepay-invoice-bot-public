@@ -45,12 +45,16 @@ def converted(runtime, data):
                 raise StateUnavailable("Утрачена запись прав")
             for ref, actor, amount, deadline in source.execute(
                     "SELECT reference,issuer_id,amount,deadline FROM issue_approvals"):
-                target.put("approvals", "ref", ref, [actor, amount, deadline])
+                target.put("approvals", "ref", ref, {"terms": [actor, amount, deadline], "order_id": None})
             orders = {r["id"]: dict(r) for r in source.execute("SELECT * FROM orders")}
             for oid, order in orders.items():
                 billing.save_order(order)
-                if order["approval_ref"]:
-                    target.put("refs", "approval", order["approval_ref"], oid)
+                ref = order["approval_ref"]
+                if ref:
+                    # A legacy order with unknown terms still consumes its reference.
+                    bound = target.get("approvals", "ref", ref) or {"terms": None}
+                    target.put("approvals", "ref", ref, dict(bound, order_id=oid))
+                    target.put("refs", "approval", ref, oid)
                 if order["request_key"]:
                     target.put("refs", f"draft:{order['trainer']}", order["request_key"], oid)
             last = 0

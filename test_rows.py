@@ -1,4 +1,5 @@
 """Production row runtime, offline. The same scenarios also run against local YDB."""
+from contextlib import contextmanager
 from types import SimpleNamespace
 from cloud_state import StateUnavailable, StateBusy
 from threading import RLock
@@ -20,6 +21,9 @@ class MemoryRows:
 
     def create_schema(self, deadline):
         pass
+
+    def retryable(self, error):
+        return isinstance(error, (ConnectionError, TimeoutError))
 
     def transact(self, fn, deadline):
         with self.lock:
@@ -55,6 +59,25 @@ class RowTests(unittest.TestCase):
     def invoke(self, event, version=None):
         return run_event(event, self.store, self.settings.copy(), self.api, self.provider, self.login,
                          version or self.version, clock=lambda: self.now)
+
+    @contextmanager
+    def interrupt_result(self, after_call, *, committed):
+        """Fail the first transaction after an external call, before or after commit."""
+        transact = self.store.transact
+        failed = False
+
+        def interrupt(fn, deadline):
+            nonlocal failed
+            if not failed and after_call():
+                failed = True
+                if committed:
+                    transact(fn, deadline)
+                raise TimeoutError("lost YDB response")
+            return transact(fn, deadline)
+
+        with patch.object(self.store, "transact", side_effect=interrupt):
+            yield
+        self.assertTrue(failed)
 
     def test_owner_report_never_opens_sqlite(self):
         with patch("sqlite3.connect", side_effect=AssertionError("SQLite on a cloud event")):
@@ -98,6 +121,25 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OWNER))
         self.invoke(self.telegram(OWNER, label="Отчёт за месяц"))
         self.assertIn("Итог неполный", self.api.last(OWNER)["text"])
+
+    def test_known_bill_survives_timeout_before_or_after_result_commit(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                self.now += 70
+                event = self.confirmation()
+                before = len(self.provider.creations)
+                with self.interrupt_result(lambda: len(self.provider.creations) > before, committed=committed):
+                    self.invoke(event)
+                self.now += 70
+                self.invoke(event)
+                number = str(before + 1)
+                self.assertEqual(len(self.provider.creations), before + 1)
+                self.assertIn(self.provider.link(number), self.api.last(TRAINER)["text"])
+                self.provider.paid.add(number)
+                with patch.object(self.provider, "status", wraps=self.provider.status) as status:
+                    self.invoke(self.telegram(TRAINER, label="Обновить статус"))
+                    status.assert_called_once_with(number)
+                self.assertIn("Оплачено", self.api.last(TRAINER)["text"])
 
     def test_slow_provider_does_not_lock_report_or_start_second_poll(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -247,6 +289,27 @@ class RowTests(unittest.TestCase):
             self.invoke(self.telegram(TRAINER), version="b"*32)
         self.assertFalse(self.provider.creations)
 
+    def test_revoked_issuer_can_refresh_own_bill_without_link_access(self):
+        self.invoke(self.confirmation())
+        self.invoke(self.telegram(OWNER))
+        self.invoke(self.telegram(OWNER, label="Кто может выставлять ссылки"))
+        self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Отключить")))
+        self.invoke(self.telegram(TRAINER))
+        self.invoke(self.telegram(TRAINER, label="Мои счета"))
+        self.invoke(self.telegram(TRAINER, label=self.button(TRAINER, "Счёт №1")))
+        self.now += 60
+        self.invoke(self.telegram(TRAINER, label="Обновить статус"))
+        card = self.api.last(TRAINER)
+        self.assertIn("Ожидает оплаты", card["text"])
+        self.assertNotIn(self.provider.link(1), str(card))
+        self.assertNotIn("Скопировать ссылку", str(card))
+        self.assertNotIn("Получить ссылку", str(card))
+        self.provider.paid.add("1")
+        self.now += 60
+        self.invoke(self.telegram(TRAINER, label="Обновить статус"))
+        self.assertIn("Оплачено", self.api.last(TRAINER)["text"])
+        self.assertEqual(len(self.provider.creations), 1)
+
     def test_paid_manual_receipt_and_manager_report(self):
         self.invoke(self.confirmation())
         self.provider.paid.add("1")
@@ -298,6 +361,25 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(TRAINER))
         self.invoke(self.telegram(TRAINER, label=self.button(TRAINER, "Счёт №1")))
         self.assertIn("Нужна сверка", self.api.last(TRAINER)["text"])
+
+    def test_health_rechecks_one_time_expiry_after_commit(self):
+        from datetime import datetime, timezone
+        end = self.now + 1
+        self.settings["approved_issue"] = dict(reference="boundary", issuer_id=TRAINER, amount_rubles=875,
+            expires_at=datetime.fromtimestamp(end, timezone.utc).isoformat())
+        transact = self.store.transact
+
+        def finish_at_expiry(fn, deadline):
+            result = transact(fn, deadline)
+            self.now = end
+            return result
+
+        with patch.object(self.store, "transact", side_effect=finish_at_expiry), \
+                self.assertRaises(StateUnavailable):
+            self.invoke({"operation": "health"}, "b"*32)
+        self.assertEqual(self.now, end)
+        self.assertFalse(self.provider.creations)
+        self.assertFalse(self.api.history)
 
     def test_expired_approval_and_replayed_activation_cannot_reopen(self):
         from datetime import datetime, timezone
@@ -383,6 +465,26 @@ class RowTests(unittest.TestCase):
                 self.invoke(event)
             self.invoke(event)
             self.assertEqual([m for m, _ in self.api.history].count("sendMessage"), count)
+
+    def test_failed_send_survives_timeout_saving_the_retry_decision(self):
+        from telegram_transport import TelegramAPIError, TelegramNotSent
+        for error, committed, sends in ((TelegramNotSent(), False, 2), (TelegramAPIError(429), False, 2),
+                                        (TelegramNotSent(), True, 2), (TelegramAPIError(None), True, 1),
+                                        (TelegramAPIError(None), False, 1)):
+            with self.subTest(error=type(error).__name__, code=error.code, committed=committed):
+                self.now += 70
+                event = self.telegram(OWNER)
+                self.api.history.clear()
+                self.api.failure = error
+                with self.interrupt_result(lambda: self.api.history, committed=committed), \
+                        self.assertRaises(TelegramAPIError) as raised:
+                    self.invoke(event)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(len(self.api.history), 1)
+                self.invoke(event)
+                self.invoke(event)
+                self.assertEqual([m for m, _ in self.api.history], ["sendMessage"] * sends)
+                self.assertIn("Отчёт за месяц", str(self.api.last(OWNER)))
 
     def test_inflight_report_blocks_role_change_during_cutover(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -539,6 +641,28 @@ class RowTests(unittest.TestCase):
         self.assertEqual(len(self.provider.creations), 1)
         self.assertEqual(self.provider.creations[0][0]["amount"], "875.00")
         self.assertIs(self.provider.creations[0][0]["send_sms"], False)
+
+    def test_missing_approval_index_cannot_reopen_a_used_agreement(self):
+        from datetime import datetime, timezone
+        approval = dict(reference="used", issuer_id=TRAINER, amount_rubles=875,
+                        expires_at=datetime.fromtimestamp(self.now+600, timezone.utc).isoformat())
+        self.settings["approved_issue"] = approval
+        self.switch("b"*32, self.version)
+        self.invoke(self.telegram(TRAINER))
+        self.invoke(self.telegram(TRAINER, label="Согласованный счёт · 875 ₽"))
+        self.invoke(self.telegram(TRAINER, label="Получить ссылку"))
+        self.invoke(self.telegram(TRAINER))
+        reopen = self.telegram(TRAINER, label="Согласованный счёт · 875 ₽")
+        self.store.transact(lambda db: db.delete("refs", "approval", "used"), time.monotonic() + 10)
+        with self.assertRaises(StateUnavailable):
+            self.invoke(reopen)
+        self.settings["approved_issue"] = None
+        self.switch("a"*32, self.version)
+        self.invoke({"operation": "initialize"})
+        self.settings["approved_issue"] = approval
+        with self.assertRaises(StateUnavailable):
+            self.invoke({"operation": "health"}, "b"*32)
+        self.assertEqual(len(self.provider.creations), 1)
 
     def test_missing_counter_cannot_reuse_an_order_number(self):
         self.invoke(self.confirmation())

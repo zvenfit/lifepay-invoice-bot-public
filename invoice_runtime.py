@@ -57,6 +57,7 @@ class Runtime:
     def __init__(self, store, config, api, provider, login, release, clock, deadline):
         self.store, self.config, self.api, self.provider = store, config, api, provider
         self.clock, self.deadline, self.release = clock, deadline, release
+        self.finish_deadline = deadline + 17
         self.login = login
         self.binding = [account_fingerprint(login, api.bot_id), config.staff.trainer]
         self.owner = secrets.token_hex(16)
@@ -67,10 +68,8 @@ class Runtime:
             raise StateUnavailable("Не подтверждена привязка рабочей базы")
         if live and (control["active"] != self.release or control["mode"] != mode(self.config)):
             raise StateUnavailable("Версия не активна")
-        approval = self.config.approved_issue
-        if live and approval and db.get("approvals", "ref", approval.reference) != [
-                approval.issuer_id, approval.amount, approval.deadline]:
-            raise StateUnavailable("Нет подтверждения согласования")
+        if live and self.config.approved_issue:
+            RowBilling(db, self.config, self.clock).check_approval()
         return control
 
     def transaction(self, fn, *, finishing=False):
@@ -81,7 +80,12 @@ class Runtime:
                 if control and control.get("rollback"):
                     db.put(*CONTROL, dict(control, rollback=False))
             return result
-        return self.store.transact(apply, self.deadline + (17 if finishing else 0))
+        return self.store.transact(apply, self.finish_deadline if finishing else self.deadline)
+
+    def persist_result(self, fn):
+        # Only idempotent writes after an external call. Never repeat the claim or the call.
+        return retry_state_change(lambda _: self.transaction(fn, finishing=True),
+                                  self.finish_deadline, retryable=self.store.retryable)
 
     def initial_control(self):
         return {"binding": self.binding, "schema": 1, "active": self.release, "mode": "paused",
@@ -113,14 +117,9 @@ class Runtime:
             raise StateUnavailable("Утрачена запись прав")
         approval = self.config.approved_issue
         if approval:
-            terms = [approval.issuer_id, approval.amount, approval.deadline]
-            bound = db.get("approvals", "ref", approval.reference)
             if approval.is_expired(self.clock()) or not b.issuer_status(approval.issuer_id):
                 raise StateUnavailable("Согласование недоступно")
-            if bound is None and not db.get("refs", "approval", approval.reference):
-                db.put("approvals", "ref", approval.reference, terms)
-            elif bound != terms:
-                raise StateUnavailable("Условия расходятся с согласованием")
+            b.check_approval(bind=True)
         return control
 
     def activate(self, db, previous, generation):
@@ -193,11 +192,15 @@ class Runtime:
                     response = self.provider.create(effect["payload"], effect["attempt"])
                 except (ValueError, OSError):
                     pass  # The committed review attempt remains authoritative.
+        if response is not None:
+            def save_bill(db):
+                self.check(db)
+                RowBilling(db, self.config, self.clock).created(actor, effect, response)
+            self.persist_result(save_bill)
+
         def complete(db):
-            b = RowBilling(db, self.config, self.clock)
-            if effect["kind"] == "create":
-                b.created(actor, effect, response)
             self.check(db)
+            b = RowBilling(db, self.config, self.clock)
             record = db.get(*update)
             payload = self.order_reply(Dialogue(b, self.api), db, actor, mid, record)
             db.put(*update, dict(record, payload=payload))
@@ -403,19 +406,24 @@ class Runtime:
         finally:
             def finish(db):
                 db.prefetch(lock, update, *(key("buttons", actor, t) for t in presented))
-                owned(db)
                 record = db.get(*update)
+                pending = retry and not delivered
+                if (db.get(*lock) or {}).get("owner") != self.owner:
+                    # The commit may have succeeded and released the chat before timeout.
+                    if record and record["pending"] == pending:
+                        return
+                    raise StateUnavailable("Чат уже обрабатывается другим вызовом")
                 if delivered:
                     for token in presented:
                         button = db.get("buttons", actor, token)
                         if button:
                             button["spec"]["presented"] = CARD_VERSION
                             db.put("buttons", actor, token, button)
-                record["pending"] = retry and not delivered
-                record["payload"] = saved if record["pending"] else None
+                record["pending"] = pending
+                record["payload"] = saved if pending else None
                 db.put(*update, record)
                 db.delete(*lock)
-            self.transaction(finish, finishing=True)
+            self.persist_result(finish)
 
 
 def run_event(event, store, settings, api, provider, login, release, *, clock=time.time, deadline=None):
@@ -439,6 +447,8 @@ def run_event(event, store, settings, api, provider, login, release, *, clock=ti
             runtime.transaction(lambda db: migrate(runtime, db, operation, event, CONTROL))
     elif operation == "health":
         control = runtime.transaction(runtime.verify)
+        if config.approved_issue and config.approved_issue.is_expired(clock()):
+            raise StateUnavailable("Срок согласованной выдачи истёк")
         result.update(generation=control["generation"], active=control["active"], active_mode=control["mode"])
     elif operation == "activate":
         runtime.transaction(lambda db: runtime.activate(db, event.get("previous"), event.get("generation")))

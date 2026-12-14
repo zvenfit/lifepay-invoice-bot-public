@@ -62,6 +62,9 @@ class Rows:
         self.state, self.prefix = state, prefix
         self.legacy = "zvenfit_invoice_state" if prefix == "invoice_" else prefix + "legacy"
 
+    def retryable(self, error):
+        return self.state.retryable(error)
+
     def create_schema(self, deadline):
         def create(session):
             ddl = SCHEMA.replace("zvenfit_invoice_state", self.legacy)

@@ -70,6 +70,18 @@ class RowBilling:
         if not self.issuer_status(actor):
             raise Denied("Выставление ссылок отключено")
 
+    def check_approval(self, *, bind=False):
+        approval = self.approved_issue
+        ref = approval.reference
+        record, index = key("approvals", "ref", ref), key("refs", "approval", ref)
+        self.db.prefetch(record, index)
+        bound, oid = self.db.get(*record), self.db.get(*index)
+        terms = [approval.issuer_id, approval.amount, approval.deadline]
+        if bind and bound is None and oid is None:
+            self.db.put(*record, {"terms": terms, "order_id": None})
+        elif bound != {"terms": terms, "order_id": oid}:
+            raise StateUnavailable("Не подтверждены условия или заказ согласования")
+
     def issuer_snapshot(self):
         rows = self.db.scan("access", "issuers")
         return {int(i): bool(r["enabled"]) for i, r in rows}, sum(r["revision"] for _, r in rows)
@@ -158,6 +170,10 @@ class RowBilling:
                              drafted_at=int(self.clock()), approval_ref=ref))
         if ref or request_key:
             self.db.put(*index, oid)
+        if approval:
+            # Keep the original order even if the secondary index is lost.
+            bound = self.db.get("approvals", "ref", ref)
+            self.db.put("approvals", "ref", ref, dict(bound, order_id=oid))
         return oid
 
     def choose(self, trainer, oid, variant, note):
@@ -263,7 +279,6 @@ class RowBilling:
         self.save_attempt(order, a)
 
     def refresh(self, actor, order, attempts, attempt_id):
-        self.require_issuer(actor)
         if actor != order["trainer"]:
             raise Denied("Доступ к счёту закрыт")
         if any(a["active"] and a["id"] == attempt_id for a in attempts):
