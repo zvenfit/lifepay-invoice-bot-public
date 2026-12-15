@@ -283,7 +283,9 @@ def select_candidate(function_id, description, environment, versions, token, exp
     return reference, existing
 
 
-def publish(sha, package, token, *, initialize, issuance_mode="paused", version_proof=""):
+def publish(sha, package, token, *, initialize, issuance_mode="paused", version_proof="", prepare_rows=False):
+    if prepare_rows and (initialize or issuance_mode != "paused" or version_proof):
+        raise DeploymentError("Подготовка таблиц требует отдельного запуска на паузе без инициализации и version-proof")
     if issuance_mode not in ISSUANCE_MODES or (initialize and issuance_mode != "paused"):
         raise DeploymentError("Инициализация доступна только при паузе выдачи")
     if initialize and version_proof:
@@ -352,21 +354,25 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
     if version_proof and selected_proof != version_proof:
         raise DeploymentError("Выбранная версия не совпадает с согласованным version-proof")
     print(f"Кандидат выбран. SHA {sha}, режим {issuance_mode}, version-proof {selected_proof}", flush=True)
-    operation = "initialize" if initialize else "health"
+    operation = "prepare" if prepare_rows else "initialize" if initialize else "health"
     probe = request(f"https://functions.yandexcloud.net/{function_id}?tag={tag}&integration=raw", token=token,
-                    stage="Инициализация YDB" if initialize else "Проверка health",
+                    stage="Подготовка таблиц" if prepare_rows else "Инициализация YDB" if initialize else "Проверка health",
                     payload={"operation": operation, "expected_version": version_id}, timeout=65)
     if (probe.get("ok") is not True or probe.get("release") != sha or probe.get("operation") != operation
-            or probe.get("function_version") != version_id
+            or probe.get("storage") != "rows-v1" or probe.get("function_version") != version_id
             or probe.get("release_ref") != reference or probe.get("issuance_mode") != issuance_mode):
         raise DeploymentError("Функция не подтвердила готовность точной версии")
-    print("Кандидат прошёл проверку")
+    if prepare_rows:
+        print("Проверен источник и подготовлены таблицы. Перенос и переключение не выполнялись.")
+    else:
+        print("Кандидат прошёл проверку")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
     parser.add_argument("--initialize", action="store_true")
+    parser.add_argument("--prepare-rows", action="store_true")
     parser.add_argument("--issuance-mode", choices=ISSUANCE_MODES, default="paused")
     parser.add_argument("--version-proof", default="", help="Only verify the original version for this proof")
     args = parser.parse_args()
@@ -383,7 +389,7 @@ def main():
         parser.error("Проверка по version-proof требует выключенной инициализации")
     try:
         publish(sha, args.package.read_bytes(), exchange(account), initialize=args.initialize,
-                issuance_mode=args.issuance_mode, version_proof=args.version_proof)
+                issuance_mode=args.issuance_mode, version_proof=args.version_proof, prepare_rows=args.prepare_rows)
     except (DeploymentError, KeyError, OSError) as error:
         parser.exit(1, f"{error if isinstance(error, DeploymentError) else 'Не заданы параметры выкладки или недоступен пакет'}\n")
 

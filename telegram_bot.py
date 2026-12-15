@@ -357,6 +357,13 @@ class TelegramBot:
         db.execute("""INSERT INTO telegram_forms VALUES(?,?,?) ON CONFLICT(actor) DO UPDATE SET
                       form=excluded.form,expires_at=excluded.expires_at""", (actor, json.dumps(form), now + FORM_TTL))
 
+    @staticmethod
+    def cancel_buttons(db, actor):
+        tokens = db.execute("SELECT token,spec FROM telegram_buttons WHERE actor=? AND used=0", (actor,)).fetchall()
+        db.executemany("UPDATE telegram_buttons SET used=1 WHERE ? = token",
+                       [(row["token"],) for row in tokens if json.loads(row["spec"])["action"]
+                        in ("new", "approved_issue", "choices", *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS)])
+
     def dispatch(self, db, actor, message, spec, button_key, now):
         try:
             if spec is None:
@@ -365,11 +372,7 @@ class TelegramBot:
                 if command in ("/start", "/cancel"):
                     self.clear_form(db, actor)
                     if command == "/cancel":
-                        tokens = db.execute("SELECT token,spec FROM telegram_buttons WHERE actor=? AND used=0",
-                                            (actor,)).fetchall()
-                        db.executemany("UPDATE telegram_buttons SET used=1 WHERE ? = token",
-                                       [(row["token"],) for row in tokens if json.loads(row["spec"])["action"]
-                                        in ("new", "approved_issue", "choices", *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS)])
+                        self.cancel_buttons(db, actor)
                     return self.home(actor, show_id=command == "/start")
                 form = self.get_form(db, actor)
                 if form and form["action"] == "choose_amount":
@@ -590,8 +593,7 @@ class TelegramBot:
         return "\n\n".join(filter(None, [title, "\n".join(result["text"])]))[:limit]
 
     @staticmethod
-    def render_button(db, actor, option, now, digest):
-        button_key = "z" + secrets.token_urlsafe(18)
+    def button_spec(option, digest):
         action = option["action"]
         params, fields = option.get("params", {}), option.get("fields", [])
         if action == "report" and fields:
@@ -607,6 +609,12 @@ class TelegramBot:
         spec = {"action": action, "params": params, "fields": fields}
         if action in ("confirm", "manual_receipt"):
             spec["card_digest"] = digest
+        return spec
+
+    @staticmethod
+    def render_button(db, actor, option, now, digest):
+        button_key = "z" + secrets.token_urlsafe(18)
+        spec = TelegramBot.button_spec(option, digest)
         db.execute("INSERT INTO telegram_buttons (token,actor,spec,expires_at) VALUES(?,?,?,?)",
                    (button_key, actor, json.dumps(spec), now + BUTTON_TTL))
         return {"text": option["label"][:80], "callback_data": button_key}

@@ -20,7 +20,8 @@ from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 from billing import AMOUNTS, DESCRIPTION, Billing
-from cloud_function import TIMER, classify, handler, run
+from cloud_function import TIMER, classify, _handle
+from snapshot_fixture import run
 from cloud_state import StateBusy, StateUnavailable, YdbState, query_session_pool, restore_pair, snapshot_pair
 from database import connection
 from ops import backup
@@ -31,6 +32,11 @@ from telegram_bot import BUTTON_TTL
 from telegram_timing import TelegramTiming
 from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 from test_telegram import FakeProvider, FakeTelegram, OWNER, MANAGER, TRAINER
+
+
+def handler(event, context):
+    """Preserve the previous version as an executable migration fixture."""
+    return _handle(event, context, run)
 
 
 class MemoryState:
@@ -1737,6 +1743,29 @@ class CloudTest(unittest.TestCase):
                 "YC_FOLDER_ID": "fixture-folder", "YC_DEPLOY_SA_ID": "fixture-deploy", "YC_RUNTIME_SA_ID": "fixture-sa",
                 "YC_YDB_ENDPOINT": "grpcs://example.invalid:2135", "YC_YDB_DATABASE": "/fixture"}
 
+    def test_prepare_rows_is_separate_from_initialization_activation_and_proof(self):
+        for options in ({"initialize": True}, {"issuance_mode": "open"}, {"issuance_mode": "one-time"},
+                        {"version_proof": "original"}):
+            with self.assertRaises(DeploymentError), patch("scripts.deploy_cloud.request") as request:
+                publish("a"*40, b"fixture", "fixture", prepare_rows=True, **{"initialize": False, **options})
+            request.assert_not_called()
+        env = self.deployment_environment()
+        ref = "a"*32
+        def select(function_id, description, environment, versions, token, expected):
+            version = dict(id="fixture", functionId=function_id, description=description, status="ACTIVE",
+                           environment=dict(environment, ZVENFIT_RELEASE_REF=ref), tags=["release-"+ref])
+            return ref, version
+
+        response = dict(ok=True, storage="rows-v1", release="b"*40, operation="prepare", function_version="fixture",
+                        release_ref=ref, issuance_mode="paused")
+        with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.verify_target"), \
+                patch("scripts.deploy_cloud.list_versions", return_value=[]), \
+                patch("scripts.deploy_cloud.select_candidate", side_effect=select), \
+                patch("scripts.deploy_cloud.request", return_value=response) as probe, redirect_stdout(StringIO()):
+            publish("b"*40, b"fixture", "fixture", initialize=False, prepare_rows=True)
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(probe.call_args.kwargs["payload"], {"operation":"prepare", "expected_version":"fixture"})
+
     def test_recovery_of_version_creation_uses_same_key_and_checks_actual_settings(self):
         sha = "a" * 40
         env = self.deployment_environment()
@@ -1763,7 +1792,7 @@ class CloudTest(unittest.TestCase):
             self.assertTrue(url.startswith("https://functions.yandexcloud.net/fixture-function?"))
             probes.append(payload)
             return {"ok": True, "release": sha, "operation": "initialize", "function_version": "fixture-version",
-                    "release_ref": parse_qs(urlsplit(url).query)["tag"][0].removeprefix("release-"), "issuance_mode": "paused"}
+                    "storage": "rows-v1", "release_ref": parse_qs(urlsplit(url).query)["tag"][0].removeprefix("release-"), "issuance_mode": "paused"}
 
         # A recently accepted version is temporarily missing from the list on the next run.
         with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.request", side_effect=api), \
@@ -1817,7 +1846,7 @@ class CloudTest(unittest.TestCase):
             self.assertTrue(url.startswith("https://functions.yandexcloud.net/fixture-function?"))
             probes.append(payload)
             return {"ok": True, "release": sha, "operation": "initialize", "function_version": "fixture-version",
-                    "release_ref": versions[0]["environment"]["ZVENFIT_RELEASE_REF"], "issuance_mode": "paused"}
+                    "storage": "rows-v1", "release_ref": versions[0]["environment"]["ZVENFIT_RELEASE_REF"], "issuance_mode": "paused"}
 
         with patch.dict("os.environ", env, clear=True), patch("scripts.deploy_cloud.request", side_effect=api), \
                 redirect_stdout(StringIO()):
@@ -1909,7 +1938,7 @@ class CloudTest(unittest.TestCase):
                 probes.append(version["id"])
                 settings = version["environment"]
                 return {"ok": True, "release": settings["ZVENFIT_RELEASE_SHA"], "operation": "health",
-                        "function_version": version["id"], "release_ref": settings["ZVENFIT_RELEASE_REF"],
+                        "storage": "rows-v1", "function_version": version["id"], "release_ref": settings["ZVENFIT_RELEASE_REF"],
                         "issuance_mode": settings["ZVENFIT_ISSUANCE_MODE"], **overrides}
             if url == f"{FUNCTIONS}/functions/{function_id}":
                 return {"id": function_id, "folderId": env["YC_FOLDER_ID"], "status": "ACTIVE",
@@ -1960,7 +1989,7 @@ class CloudTest(unittest.TestCase):
             release(issuance_mode="open")
             self.assertEqual(writes[3]["environment"]["ZVENFIT_ISSUANCE_MODE"], "open")
             self.assertEqual(probes, ["version-1", "version-1", "version-2", "version-2", "version-3", "version-4"])
-            for field, value in (("release_ref", first_ref), ("function_version", "version-1")):
+            for field, value in (("release_ref", first_ref), ("function_version", "version-1"), ("storage", "old")):
                 with patch.dict(overrides, {field: value}), self.assertRaisesRegex(DeploymentError, "готовность точной версии"):
                     release(issuance_mode="open")
             with self.assertRaisesRegex(DeploymentError, "version-proof требует выключенной инициализации"):
@@ -1974,7 +2003,7 @@ class CloudTest(unittest.TestCase):
             with self.assertRaisesRegex(DeploymentError, "недоступна для проверки"):
                 release(version_proof=proof)
         self.assertEqual(len(writes), 4)
-        self.assertEqual(len(probes), 9)
+        self.assertEqual(len(probes), 10)
         self.assertEqual(versions[active_tag]["tags"], [active_tag])
         self.assertEqual(versions[active_tag]["id"], "previous")
         for value in (*env.values(), "rotated-api-key", "version-1", "previous"):

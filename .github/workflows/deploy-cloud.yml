@@ -11,6 +11,10 @@ on:
         description: Initialize the confirmed empty YDB on first deployment
         default: false
         type: boolean
+      prepare_rows:
+        description: Prepare empty tables and check the legacy snapshot without activating or migrating
+        default: false
+        type: boolean
       issuance_mode:
         description: Use paused unless a separate issuance release was approved
         type: choice
@@ -50,6 +54,7 @@ jobs:
       - name: Publish and probe the private candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          PREPARE_ROWS: ${{ inputs.prepare_rows }}
           INITIALIZE_STATE: ${{ inputs.initialize_state }}
           ISSUANCE_MODE: ${{ inputs.issuance_mode }}
           VERSION_PROOF: ${{ inputs.version_proof }}
@@ -80,6 +85,9 @@ jobs:
           args=()
           if [[ "$INITIALIZE_STATE" == true ]]; then
             args+=(--initialize)
+          fi
+          if [[ "$PREPARE_ROWS" == true ]]; then
+            args+=(--prepare-rows)
           fi
           unset GH_TOKEN
           python3 -B scripts/deploy_cloud.py "$RUNNER_TEMP/invoice-function.zip" \
