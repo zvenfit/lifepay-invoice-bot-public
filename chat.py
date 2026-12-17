@@ -13,6 +13,7 @@ RECEIPTS = {"pending":"Требует сверки", "printed":"Фискализ
 CONFIRM_LABEL = "Получить ссылку"
 REPORT_LABEL = "Отчёт за месяц"
 RECEIPT_LABELS = {"manual_ok": "Чек сверен", "problem": "Ошибка в чеке"}
+ACCESS_HINT = "Доступ выдаёт владелец ZvenFit."
 DELIVERY = {"manual":"Ручная отправка", "queued":"Передано имитатору почты",
             "delivered":"Имитатор подтвердил доставку"}
 
@@ -50,6 +51,15 @@ def require(actor, *allowed):
         raise Denied("Для этой роли действие недоступно")
 
 
+class AccessRequired(Denied):
+    """The account has no active role in the bot."""
+
+
+def access_request(actor):
+    lines = [ACCESS_HINT, f"Ваш Telegram ID — {actor}. Передайте его владельцу."]
+    return screen("Счета за занятия", lines, copy_id=str(actor))
+
+
 class Chat:
     def __init__(self, billing):
         self.b = billing
@@ -72,12 +82,16 @@ class Chat:
         if (type(actor) is not int or not 0 < actor < 2**52 or update.get("chat_type") != "private"
                 or type(update.get("chat_id")) is not int or update["chat_id"] != actor):
             raise Denied("Нужен привязанный личный чат")
-        issuer = self.b.issuer_status(actor)
-        if actor not in self.role_names() and issuer is None:
-            raise Denied("Нужен привязанный личный чат")
         action, p = update.get("action","home"), update.get("params",{})
         if not isinstance(p, dict) or not isinstance(action,str):
             raise ValueError("Некорректная команда")
+        issuer = self.b.issuer_status(actor)
+        staff = self.b.staff
+        separate_role = actor in (staff.owner, staff.manager, staff.admin) or (self.b.browser_demo and actor == SIM)
+        if not issuer and not separate_role:
+            if self.b.browser_demo and action == "home" and (actor in self.role_names() or issuer is False):
+                return access_request(actor)
+            raise AccessRequired(ACCESS_HINT)
         if action == "home":
             return self.home(actor)
         if action in ("issuer_access", "set_issuer"):
@@ -124,7 +138,7 @@ class Chat:
             require(actor, SIM)
             return self.sim_action(action,p)
         if action == "orders" or order_picker:
-            if actor != self.b.staff.admin and issuer is None:
+            if actor != self.b.staff.admin and not issuer:
                 raise Denied("Нет доступа к счетам")
             if order_picker:
                 return self.period_picker(action, p, target="orders")
@@ -143,7 +157,7 @@ class Chat:
             if action in ("manual_receipt","attach","release","mock_email","reconcile_payment","simulate_paid"):
                 require(actor, self.b.staff.admin)
             elif action == "open":
-                if actor != self.b.staff.admin and issuer is None:
+                if actor != self.b.staff.admin and not issuer:
                     raise Denied("Нет доступа к счетам")
             elif not issuer:
                 raise Denied("Выставление ссылок отключено")
@@ -245,22 +259,21 @@ class Chat:
             message.append("Выставление счетов приостановлено до сверки.")
         if actor == self.b.staff.admin:
             options.append(button("Счета на сверку", "orders"))
-        elif issuer is not None:
-            if issuer:
-                now = self.b.clock()
-                recent = [order_button(row, actor, now, {}) for row in self.b.orders(actor, limit=3)]
-                options.extend(recent)
-                if recent:
-                    message.append("Последние счета")
-                elif not self.b.issuance_paused:
-                    message.append("Выберите сумму в новом счёте, чтобы получить первую ссылку на оплату.")
+        elif issuer:
+            now = self.b.clock()
+            recent = [order_button(row, actor, now, {}) for row in self.b.orders(actor, limit=3)]
+            options.extend(recent)
+            if recent:
+                message.append("Последние счета")
+            elif not self.b.issuance_paused:
+                message.append("Выберите сумму в новом счёте, чтобы получить первую ссылку на оплату.")
             options.append(button("Мои счета", "orders"))
         if actor in (self.b.staff.owner, self.b.staff.manager):
             options.append(button(REPORT_LABEL, "report"))
         if actor == self.b.staff.owner:
             options.append(button("Кто может выставлять ссылки", "issuer_access"))
         if not options:
-            message.append("Право выставлять ссылки выдаёт владелец.")
+            return access_request(actor)
         return screen("Счета за занятия", message, options, trainer_home=bool(issuer and actor != self.b.staff.admin))
 
     def sim_home(self):

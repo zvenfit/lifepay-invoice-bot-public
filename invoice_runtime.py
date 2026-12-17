@@ -8,7 +8,7 @@ import secrets
 import time
 
 from billing import Billing, Denied
-from chat import Chat, CONFIRM_LABEL
+from chat import Chat, CONFIRM_LABEL, AccessRequired, access_request
 from cloud_state import StateBusy, StateUnavailable, retry_state_change, state_time_remaining
 from invoice_billing import RowBilling, sequence
 from invoice_store import TABLES, key
@@ -304,15 +304,22 @@ class Runtime:
                 result = bot.screen_for(actor, action, params, None)
                 if action == "report" and bot.message_text(result) != payload["text"]:
                     return bot.render(db, actor, payload["message_id"], result, self.clock())
+        except AccessRequired:
+            return bot.render(db, actor, payload["message_id"], access_request(actor), self.clock())
         except (Denied, ValueError):
             return dict(payload, text="Действие сейчас недоступно. Откройте /start.",
                         reply_markup={"inline_keyboard": []}, _gate=None, _offer_link=False)
         return payload
 
     def order_reply(self, bot, db, actor, mid, record):
-        result = bot.screen_for(actor, "open", {"order_id": record["order"]}, None)
-        if record.get("issuing"):
-            result["_offer_link"] = True
+        try:
+            result = bot.screen_for(actor, "open", {"order_id": record["order"]}, None)
+        except Denied:
+            # Access may change while LIFE PAY is responding or before a retry.
+            result = bot.home(actor, show_id=True)
+        else:
+            if record.get("issuing"):
+                result["_offer_link"] = True
         return bot.render(db, actor, mid, result, self.clock())
 
     @staticmethod
@@ -332,6 +339,9 @@ class Runtime:
                 current = bot.call_chat(actor, "open", params)
                 payload["text"] = bot.message_text(current)
                 ready = current.get("invoice_confirmation", False)
+        except AccessRequired:
+            initial = bot.render(db, actor, saved["message_id"], access_request(actor), self.clock())
+            return self.outgoing(initial), []
         except (Denied, ValueError):
             return dict(payload, text="Действие сейчас недоступно. Откройте /start.",
                         reply_markup={"inline_keyboard": []}), []
@@ -354,7 +364,9 @@ class Runtime:
         return payload, attested
 
     def deliver(self, saved, actor, mid, update, lock):
-        card = saved.get("_gate") and saved["_gate"][0] == "open"
+        action, params = saved.get("_gate") or (None, {})
+        orders = action == "orders" or params.get("scope") == "orders"
+        issuer_screen = action == "choices" or (orders and actor != self.config.staff.admin)
 
         def owned(db):
             if (db.get(*lock) or {}).get("owner") != self.owner:
@@ -368,16 +380,21 @@ class Runtime:
                 # A fallback send is a new effect. Build it from the original, link-free
                 # screen under the same authorization check as its durable claim.
                 db.put(*update, dict(db.get(*update), pending=False, payload=None))
-            if card:
+            if action == "open":
                 return self.payment_card(db, saved)
-            checked = self.recheck(Dialogue(RowBilling(db, self.config, self.clock), self.api), db, saved)
+            billing = RowBilling(db, self.config, self.clock)
+            # The click already built the screen. Reuse it without scanning order
+            # history again if the issuer still has access at edit time.
+            if not send and billing.issuer_status(actor):
+                return self.outgoing(saved), []
+            checked = self.recheck(Dialogue(billing, self.api), db, saved)
             return self.outgoing(checked), []
 
         presented = []
         delivered, sending, retry = False, False, True
         try:
             state_time_remaining(self.deadline)
-            if mid and card:
+            if mid and (action == "open" or issuer_screen):
                 payload, presented = self.transaction(prepare)
             else:
                 payload = self.outgoing(saved)

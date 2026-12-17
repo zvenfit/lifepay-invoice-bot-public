@@ -12,7 +12,8 @@ from decimal import Decimal
 from pathlib import Path
 
 from billing import Denied, rubles
-from chat import CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, button, field, screen
+from chat import (CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, AccessRequired,
+                  access_request, button, field, screen)
 from database import connection
 from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 
@@ -235,7 +236,7 @@ class TelegramBot:
         offer_link = payload.pop("_offer_link", False)
         actor = payload["chat_id"]
         allow_confirmation = False
-        report = None
+        replacement = None
         try:
             if needs_admin and actor != self.chat.b.staff.admin:
                 raise Denied("Сверка недоступна")
@@ -244,17 +245,19 @@ class TelegramBot:
                 if offer_link or scope == "copy":
                     allow_confirmation = self.refresh_payment_card(payload, actor, params)
                 elif scope == "report":
-                    report = self.screen_for(actor, scope, params, None)
+                    replacement = self.screen_for(actor, scope, params, None)
                 else:
                     self.call_chat(actor, scope, params)
+        except AccessRequired:
+            replacement = access_request(actor)
         except (Denied, ValueError):
             payload["text"] = "Действие сейчас недоступно. Откройте /start."
             payload["reply_markup"] = {"inline_keyboard": []}
         with connection(self.path, write=True) as db:
             # Keep identical keyboards stable across ambiguous edits. A changed
             # report may also need different page buttons, so persist both together.
-            if report is not None and self.message_text(report) != payload["text"]:
-                refreshed = self.render(db, actor, message_id, report, self.clock())
+            if replacement is not None and self.message_text(replacement) != payload["text"]:
+                refreshed = self.render(db, actor, message_id, replacement, self.clock())
                 reply = json.dumps(refreshed)
                 db.execute("UPDATE telegram_updates SET reply=? WHERE update_id=?", (reply, uid))
                 payload["text"] = refreshed["text"]
@@ -424,6 +427,9 @@ class TelegramBot:
                         "fields": spec["fields"], "position": 0}
                 return self.prompt(db, actor, form, now)
             return self.screen_for(actor, action, params, button_key)
+        except AccessRequired:
+            self.clear_form(db, actor)
+            return access_request(actor)
         except Denied:
             self.clear_form(db, actor)
             return screen("Действие недоступно", ["Проверьте права доступа в меню."], [MENU])
@@ -434,12 +440,8 @@ class TelegramBot:
     def home(self, actor, *, show_id=False):
         try:
             return self.call_chat(actor, "home")
-        except Denied:
-            lines = ["Доступ выдаёт владелец ZvenFit."]
-            if show_id:
-                lines.append(f"Ваш Telegram ID — {actor}. Передайте его владельцу.")
-                return screen("Счета за занятия", lines, copy_id=str(actor))
-            return screen("Счета за занятия", lines)
+        except AccessRequired as error:
+            return access_request(actor) if show_id else screen("Счета за занятия", [str(error)])
 
     def check_form_access(self, actor, action, params):
         if action in PRICE_FORM_ACTIONS:
@@ -482,7 +484,8 @@ class TelegramBot:
             options.append(button("Без пометки", "field_skip", ref))
         options.append(button("‹ Назад", "field_cancel", ref))
         self.save_form(db, actor, form, now)
-        return screen(title, lines, options, _admin=action == "reconcile_payment")
+        gate = ["choices", {"order_id": params["order_id"]}] if action in PRICE_FORM_ACTIONS else None
+        return screen(title, lines, options, _admin=action == "reconcile_payment", _gate=gate)
 
     def accept_field(self, db, actor, form, value, skip, now):
         action, params = form["action"], form["params"]
