@@ -238,7 +238,7 @@ class RowTests(unittest.TestCase):
         self.assertNotIn("Мои счета", str(self.api.last(TRAINER)))
         self.invoke(self.telegram(OWNER))
         self.invoke(self.telegram(OWNER, label="Кто может выставлять ссылки"))
-        self.assertIn("Разрешить · Тренер", str(self.api.last(OWNER)))
+        self.assertIn("Разрешить · Менеджер", str(self.api.last(OWNER)))
         self.invoke(self.telegram(OWNER))
         self.invoke(self.telegram(OWNER, label="Счета на сверку"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
@@ -287,10 +287,14 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OTHER, label="Мои счета"))
         menu = self.telegram(OTHER, label="В меню")
         self.invoke(self.telegram(OWNER, label=f"Отключить · ID {OTHER}"))
+        self.assertNotIn(f"ID {OTHER}", str(self.api.last(OWNER)["reply_markup"]))
         for event in (menu, orders, self.telegram(OTHER)):
             self.invoke(event)
             self.assertEqual(self.api.last(OTHER)["text"], initial["text"])
             self.assertEqual(self.api.last(OTHER)["reply_markup"], initial["reply_markup"])
+        self.invoke(self.telegram(OWNER, label="Разрешить по Telegram ID"))
+        self.invoke(self.telegram(OWNER, text=str(OTHER)))
+        self.assertIn(f"Отключить · ID {OTHER}", str(self.api.last(OWNER)["reply_markup"]))
 
     def test_revocation_and_pause_invalidate_confirmation(self):
         event = self.confirmation()
@@ -299,7 +303,7 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Отключить")))
         self.invoke(event)
         self.assertNotIn("Ссылка для клиента", self.api.last(TRAINER)["text"])
-        self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Разрешить · Тренер")))
+        self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Разрешить · Менеджер")))
         self.invoke(self.telegram(TRAINER))
         self.invoke(self.telegram(TRAINER, label=self.button(TRAINER, "Счёт №1")))
         event = self.telegram(TRAINER, label="Получить ссылку")
@@ -338,7 +342,7 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(MANAGER))
         self.invoke(self.telegram(MANAGER, label="Отчёт за месяц"))
         self.assertIn("875 ₽", self.api.last(MANAGER)["text"])
-        self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Разрешить · Тренер")))
+        self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Разрешить · Менеджер")))
         self.invoke(self.telegram(TRAINER))
         self.invoke(self.telegram(TRAINER, label="Мои счета"))
         self.invoke(self.telegram(TRAINER, label=self.button(TRAINER, "Счёт №1")))
@@ -366,7 +370,7 @@ class RowTests(unittest.TestCase):
             for label in path[:-1]:
                 self.invoke(self.telegram(TRAINER, label=label))
             click = self.telegram(TRAINER, label=path[-1])
-            revoke = self.telegram(OWNER, label=self.button(OWNER, "Отключить · Тренер"))
+            revoke = self.telegram(OWNER, label=self.button(OWNER, "Отключить · Менеджер"))
             start = len(self.api.history)
             with patch.object(self.store, "transact", new=revoke_after_commit):
                 self.invoke(click)
@@ -378,14 +382,14 @@ class RowTests(unittest.TestCase):
                 self.assertNotIn("875 ₽", str(reply))
                 self.assertEqual(reply["reply_markup"]["inline_keyboard"],
                                  [[{"text": "Скопировать Telegram ID", "copy_text": {"text": str(TRAINER)}}]])
-            self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Разрешить · Тренер")))
+            self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Разрешить · Менеджер")))
         self.assertEqual(len(self.provider.creations), 1)
 
     def test_revocation_during_issue_keeps_result_private_and_recoverable(self):
         event = self.confirmation()
         self.invoke(self.telegram(OWNER))
         self.invoke(self.telegram(OWNER, label="Кто может выставлять ссылки"))
-        revoke = self.telegram(OWNER, label=self.button(OWNER, "Отключить · Тренер"))
+        revoke = self.telegram(OWNER, label=self.button(OWNER, "Отключить · Менеджер"))
         create = self.provider.create
 
         def finish_after_revocation(body, claim):
@@ -530,7 +534,7 @@ class RowTests(unittest.TestCase):
             self.invoke(prompt)
         self.invoke(self.telegram(OWNER))
         self.invoke(self.telegram(OWNER, label="Кто может выставлять ссылки"))
-        self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Отключить · Тренер")))
+        self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Отключить · Менеджер")))
         self.invoke(prompt)
         self.assertIn(f"Ваш Telegram ID — {TRAINER}", self.api.last(TRAINER)["text"])
         self.assertNotIn("875 ₽", str(self.api.last(TRAINER)))

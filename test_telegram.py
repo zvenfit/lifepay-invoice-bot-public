@@ -590,6 +590,25 @@ class TelegramTest(unittest.TestCase):
         self.click(MANAGER, "Декабрь")
         self.assertIn("Декабрь 2025", self.api.last(MANAGER)["text"])
 
+    def test_access_menu_keeps_roles_and_only_active_extra_ids(self):
+        self.staff = Staff(TRAINER, OWNER, MANAGER, OWNER, trainer_name="Учебная роль")
+        self.restart()
+        for user_id in range(OTHER, OTHER + 50):
+            self.billing.set_issuer(OWNER, user_id, True)
+            self.billing.set_issuer(OWNER, user_id, False)
+        self.billing.set_issuer(OWNER, OTHER + 50, True)
+        self.menu(OWNER)
+        self.click(OWNER, "Кто может выставлять ссылки")
+        self.assertIn("С правом выставления ссылок: 2.", self.api.last(OWNER)["text"])
+        self.assertEqual([b["text"] for b in self.buttons(OWNER)], [
+            "Отключить · Менеджер", "Разрешить · Администратор / Владелец",
+            "Разрешить · Управляющий", f"Отключить · ID {OTHER + 50}",
+            "Разрешить по Telegram ID", "Отключить по Telegram ID", "В меню",
+        ])
+        self.click(OWNER, "Отключить · Менеджер")
+        self.assertIn("Разрешить · Менеджер", [b["text"] for b in self.buttons(OWNER)])
+        self.assertIn("С правом выставления ссылок: 1.", self.api.last(OWNER)["text"])
+
     def test_private_identity_and_other_staff_access_survive_restart(self):
         self.bot.process_update(self.update(OWNER, text="/start", chat_type="group", chat_id=-1))
         self.bot.process_update(self.update(OWNER, text="/start", chat_id=MANAGER))
@@ -623,7 +642,9 @@ class TelegramTest(unittest.TestCase):
         self.assertIn(f"Ваш Telegram ID — {OTHER}", self.api.last(OTHER)["text"])
         self.menu(OTHER)
         self.assertEqual([option["text"] for option in self.buttons(OTHER)], ["Скопировать Telegram ID"])
-        self.click(OWNER, f"Разрешить · ID {OTHER}")
+        self.assertNotIn(f"Разрешить · ID {OTHER}", [b["text"] for b in self.buttons(OWNER)])
+        self.click(OWNER, "Разрешить по Telegram ID")
+        self.send(OWNER, str(OTHER))
         self.menu(OTHER)
         self.click(OTHER, "Мои счета")
         self.assertIn("340 ₽", self.first_bill(OTHER))
@@ -723,7 +744,7 @@ class TelegramTest(unittest.TestCase):
         self.menu(OWNER)
         self.click(OWNER, "Кто может выставлять ссылки")
         old_token = next(option["callback_data"] for option in self.buttons(OWNER)
-                         if option["text"].startswith("Отключить · Тренер"))
+                         if option["text"].startswith("Отключить · Менеджер"))
         self.billing.set_issuer(OWNER, TRAINER, False)
         self.billing.set_issuer(OWNER, TRAINER, True)
         self.restart()
