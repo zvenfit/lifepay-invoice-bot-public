@@ -345,6 +345,42 @@ class RowTests(unittest.TestCase):
         self.assertIn("Оплачено", self.api.last(TRAINER)["text"])
         self.assertEqual(len(self.provider.creations), 1)
 
+    def test_revocation_after_click_commit_hides_first_edit(self):
+        self.invoke(self.confirmation())
+        self.invoke(self.telegram(OWNER))
+        self.invoke(self.telegram(OWNER, label="Кто может выставлять ссылки"))
+        transact = self.store.transact
+
+        def revoke_after_commit(fn, deadline):
+            nonlocal revoke
+            result = transact(fn, deadline)
+            if revoke:
+                event, revoke = revoke, None
+                self.invoke(event)
+            return result
+
+        for path in (("Мои счета",), ("Мои счета", "В меню"),
+                     ("Мои счета", "Все месяцы ▾"), ("Мои счета", "Все месяцы ▾", "Изменить год"),
+                     ("Новый счёт", "875 ₽")):
+            self.invoke(self.telegram(TRAINER))
+            for label in path[:-1]:
+                self.invoke(self.telegram(TRAINER, label=label))
+            click = self.telegram(TRAINER, label=path[-1])
+            revoke = self.telegram(OWNER, label=self.button(OWNER, "Отключить · Тренер"))
+            start = len(self.api.history)
+            with patch.object(self.store, "transact", new=revoke_after_commit):
+                self.invoke(click)
+            with self.subTest(path=path):
+                replies = [(method, p) for method, p in self.api.history[start:] if p.get("chat_id") == TRAINER]
+                self.assertEqual([method for method, _ in replies], ["editMessageText"])
+                reply = replies[0][1]
+                self.assertIn(f"Ваш Telegram ID — {TRAINER}", reply["text"])
+                self.assertNotIn("875 ₽", str(reply))
+                self.assertEqual(reply["reply_markup"]["inline_keyboard"],
+                                 [[{"text": "Скопировать Telegram ID", "copy_text": {"text": str(TRAINER)}}]])
+            self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Разрешить · Тренер")))
+        self.assertEqual(len(self.provider.creations), 1)
+
     def test_revocation_during_issue_keeps_result_private_and_recoverable(self):
         event = self.confirmation()
         self.invoke(self.telegram(OWNER))
