@@ -224,7 +224,9 @@ class Chat:
     def issuer_access(self):
         issuers, revision = self.b.issuer_snapshot()
         roles = self.role_names()
-        staff = dict.fromkeys((*roles, *issuers))
+        roles[self.b.staff.trainer] = "Менеджер"
+        active = [uid for uid, enabled in issuers.items() if enabled]
+        staff = dict.fromkeys((*roles, *active))
         if self.b.browser_demo:
             staff.pop(SIM, None)
         options = []
@@ -236,11 +238,11 @@ class Chat:
                                   {"user_id":user_id, "enabled":not enabled, "revision":revision}))
         options.append(button("Разрешить по Telegram ID", "set_issuer", {"enabled":True, "revision":revision},
                               fields=[field("user_id","Telegram ID сотрудника",required=True)]))
-        names = [roles.get(uid, f"ID {uid}") for uid in issuers if issuers[uid]]
+        names = [roles.get(uid, f"ID {uid}") for uid in active]
         return screen("Кто может выставлять ссылки",
                       ["Сейчас могут: " + (", ".join(names) if names else "никто")], options,
-                      demo_staff=[uid for uid in issuers if uid not in roles],
-                      issuer_count=sum(issuers.values()), issuer_revision=revision)
+                      demo_staff=[uid for uid in active if uid not in roles],
+                      issuer_count=len(active), issuer_revision=revision)
 
     def home(self, actor):
         if self.b.browser_demo and actor == SIM:
