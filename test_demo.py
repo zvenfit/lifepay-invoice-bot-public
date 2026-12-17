@@ -503,11 +503,15 @@ class DemoAcceptance(unittest.TestCase):
             self.act(555123, "report", month="2026-11")
         self.act(OWNER, "set_issuer", user_id=MANAGER, enabled=True)
         self.assertIn("new", [b["action"] for b in self.act(MANAGER,"home")["buttons"]])
-        self.assertEqual(self.invoice(MANAGER)["state"], "waiting")
+        order = self.invoice(MANAGER)
+        self.assertEqual(order["state"], "waiting")
         self.act(OWNER, "set_issuer", user_id=MANAGER, enabled=False)
         self.assertTrue(self.act(MANAGER,"report",month="2026-11")["report"].endswith("0 ₽"))
-        with self.assertRaises(Denied):
-            self.act(MANAGER, "new")
+        self.assertEqual([b["action"] for b in self.act(MANAGER, "home")["buttons"]], ["report"])
+        for action, params in (("new", {}), ("orders", {}), ("pick_month", {"scope": "orders"}),
+                               ("open", {"order_id": order["id"]})):
+            with self.assertRaises(Denied):
+                self.act(MANAGER, action, **params)
 
     def test_revoke_blocks_old_buttons_and_survives_restart(self):
         pending = self.invoice()
@@ -518,12 +522,13 @@ class DemoAcceptance(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.press(OWNER, disable)
         self.restart()
-        for action, args in (("new",{}),("confirm",{"order_id":draft["order"]["id"]}),
+        for action, args in (("new",{}),("orders",{}),("open",{"order_id":pending["id"]}),
+                             ("confirm",{"order_id":draft["order"]["id"]}),
                              ("copy",{"order_id":pending["id"]})):
             with self.assertRaises(Denied):
                 self.act(TRAINER,action,**args)
         self.assertEqual(len(self.rows("SELECT id FROM sim_requests")), 1)
-        self.assertIsNone(self.act(TRAINER,"open",order_id=pending["id"])["order"]["url"])
+        self.assertEqual(self.act(TRAINER, "home")["buttons"], [])
         self.status(pending, 10, "2026-11-25T12:00:00+03:00")
         self.assertTrue(self.act(OWNER,"report",month="2026-11")["report"].endswith("340 ₽"))
         self.act(OWNER,"set_issuer",user_id=TRAINER,enabled=True)

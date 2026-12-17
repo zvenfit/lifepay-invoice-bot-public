@@ -96,7 +96,9 @@ class AccessUX(unittest.TestCase):
         self.act(owner, "set_issuer", user_id=trainer, enabled=False)
         with self.assertRaises(Denied):
             self.press(trainer, pending["buttons"][0])
-        self.assertIn("orders", {b["action"] for b in self.act(trainer, "home")["buttons"]})
+        for action in ("home", "orders", "open"):
+            with self.assertRaises(Denied):
+                self.act(trainer, action, order_id=pending["order"]["id"])
 
 
 if __name__ == "__main__":
