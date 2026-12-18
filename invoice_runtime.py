@@ -8,7 +8,7 @@ import secrets
 import time
 
 from billing import Billing, Denied
-from chat import Chat, CONFIRM_LABEL, AccessRequired, access_request
+from chat import Chat, CANCEL_LABEL, CANCEL_OFFER_LABEL, CONFIRM_LABEL, AccessRequired, access_request
 from cloud_state import StateBusy, StateUnavailable, retry_state_change, state_time_remaining
 from invoice_billing import RowBilling, sequence
 from invoice_store import TABLES, key
@@ -31,9 +31,28 @@ class Dialogue(TelegramBot):
     def __init__(self, billing, api):
         self.chat, self.api, self.bot_id, self.clock = Chat(billing), api, api.bot_id, billing.clock
 
+    def render(self, db, actor, message_id, result, now):
+        payload = super().render(db, actor, message_id, result, now)
+        # Older releases replay the saved keyboard verbatim. Keep cancellation
+        # controls private until this version has rechecked the current card.
+        if result.get("cancel_offer") or result.get("cancel_target"):
+            rows = payload["reply_markup"]["inline_keyboard"]
+            for index, row in enumerate(rows):
+                if row[0]["text"] in (CANCEL_OFFER_LABEL, CANCEL_LABEL):
+                    field = "cancel_target" if row[0]["text"] == CANCEL_LABEL else "cancel_offer"
+                    payload["_cancel_row"] = [index, rows.pop(index), field, result[field]]
+                    break
+        if result.get("order_list") and actor == self.chat.b.staff.owner and not payload["_admin"]:
+            # "orders" also permits an issuer's own list. Use the owner-only
+            # permission understood by previous rows-v1 releases on redelivery.
+            payload["_gate"] = ["issuer_access", {}]
+        return payload
+
     def render_button(self, db, actor, option, now, digest):
         token = "z" + secrets.token_urlsafe(18)
         spec = self.button_spec(option, digest)
+        if spec["action"] == "cancel_bill":
+            self.save_form(db, actor, {"action": "cancel_bill", "id": token}, now)
         db.put("buttons", actor, token, {"spec": spec, "expires_at": now + BUTTON_TTL})
         return {"text": option["label"][:80], "callback_data": token}
 
@@ -139,16 +158,22 @@ class Runtime:
 
     is_demo = False
 
-    def poll(self, effect):
+    def poll(self, effect, *, retry_save=False):
         state_time_remaining(self.deadline)
         read = Billing.observe if effect["kind"] == "status" else Billing.history_page
         result = read(self, effect["row"])
+        self.save_poll(effect, result, retry=retry_save)
+        return result[-1] if effect["kind"] == "status" else None
+
+    def save_poll(self, effect, result, *, retry):
         def complete(db):
             self.check(db)
             b = RowBilling(db, self.config, self.clock)
             b.finish_poll(effect, result, self.config.transaction_history)
-        self.transaction(complete, finishing=True)
-        return result[-1] if effect["kind"] == "status" else None
+        if retry:
+            self.persist_result(complete)
+        else:
+            self.transaction(complete, finishing=True)
 
     def timer(self):
         answers = []
@@ -173,6 +198,28 @@ class Runtime:
         if answers and not any(answers):
             raise StateUnavailable("LIFE PAY не вернул корректных статусов")
 
+    def cancel_bill(self, effect, actor):
+        state_time_remaining(self.deadline)
+        result = Billing.observe(self, effect["row"])
+        check = dict(effect, kind="status")
+        if result[0] != "waiting":
+            self.save_poll(check, result, retry=True)
+            return
+
+        def claim(db):
+            self.check(db)
+            b = RowBilling(db, self.config, self.clock)
+            return b.claim_cancel(actor, check, result, self.config.transaction_history)
+        if not self.transaction(claim):
+            return
+        state_time_remaining(self.deadline)
+        if self.clock() < check["row"]["expires"]:
+            try:
+                self.provider.cancel(check["row"]["number"])
+            except (ValueError, OSError):
+                pass  # The response may be lost. Only a fresh status can resolve the attempt.
+        self.poll(check, retry_save=True)
+
     def perform(self, effect, actor, mid, update):
         def authorize(db):
             self.check(db)
@@ -184,7 +231,9 @@ class Runtime:
         response = None
         if effect["kind"] == "status":
             self.poll(effect)
-        elif self.transaction(authorize):
+        elif effect["kind"] == "cancel":
+            self.cancel_bill(effect, actor)
+        elif effect["kind"] == "create" and self.transaction(authorize):
             state_time_remaining(self.deadline)
             approval = self.config.approved_issue
             if not approval or not approval.is_expired(self.clock()):
@@ -248,6 +297,10 @@ class Runtime:
             else:
                 button_row = db.get(*button) if callback else None
                 spec = button_row["spec"] if button_row and button_row["expires_at"] > now else None
+                if spec and spec["action"] == "cancel_bill":
+                    if (spec.get("presented") != CARD_VERSION or
+                            bot.get_form(db, actor) != {"action": "cancel_bill", "id": token}):
+                        spec = None
                 stale = bool(callback and not spec)
                 result = None if stale else bot.dispatch(db, actor, message, spec, token, now)
                 if spec and spec["action"] in ONE_SHOT:
@@ -333,12 +386,16 @@ class Runtime:
         try:
             if saved.get("_admin") and actor != self.config.staff.admin:
                 raise Denied()
-            if saved.get("_offer_link"):
-                ready = bot.refresh_payment_card(payload, actor, params)
-            else:
-                current = bot.call_chat(actor, "open", params)
-                payload["text"] = bot.message_text(current)
-                ready = current.get("invoice_confirmation", False)
+            current = bot.call_chat(actor, "open", params)
+            payload["text"] = bot.message_text(current)
+            if saved.get("_cancel_row"):
+                index, row, field, target = saved["_cancel_row"]
+                if target and current.get(field) == target:
+                    payload["reply_markup"]["inline_keyboard"].insert(index, row)
+            ready = current.get("invoice_confirmation", False)
+            order = current.get("order", {})
+            if saved.get("_offer_link") and order.get("can_copy"):
+                bot.add_payment_link(payload, order["url"])
         except AccessRequired:
             initial = bot.render(db, actor, saved["message_id"], access_request(actor), self.clock())
             return self.outgoing(initial), []

@@ -40,6 +40,23 @@ class ContractTests(unittest.TestCase):
         number = parse_qs(urlsplit(path).query)["number"][0]
         return {"code": 0, "data": {number: self.status_data}}
 
+    def test_bill_cancellation_uses_one_exact_number_and_does_not_retry(self):
+        exchange = MagicMock(return_value={"code": 0, "data": {}})
+        provider = LifePay("fixture-login", "fixture-key", transport=exchange)
+        for invalid in ("", "123,456", 123, None):
+            with self.assertRaises(ProviderError):
+                provider.cancel(invalid)
+        exchange.assert_not_called()
+        provider.cancel("120001")
+        exchange.assert_called_once_with("POST", "/v1/bill/cancellation", {
+            "login": "fixture-login", "apikey": "fixture-key", "number": "120001"})
+        exchange.side_effect = [{"code": 1, "data": {}}, TimeoutError()]
+        with self.assertRaises(ProviderError):
+            provider.cancel("120001")
+        with self.assertRaises(TimeoutError):
+            provider.cancel("120001")
+        self.assertEqual(exchange.call_count, 3)
+
     def invoice(self, trainer=None):
         trainer = trainer or self.staff.trainer
         order = self.b.draft(trainer)

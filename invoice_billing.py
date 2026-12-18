@@ -186,9 +186,12 @@ class RowBilling:
         if order["amount"] is None:
             self.save_order(dict(order, amount=self.prices[variant], note=note.strip()))
 
+    def can_view_all(self, actor):
+        return actor in (self.staff.admin, self.staff.owner)
+
     def details(self, actor, order_id):
         order = self.db.get("orders", "id", order_id)
-        if order is None or actor not in (order["trainer"], self.staff.admin):
+        if order is None or (actor != order["trainer"] and not self.can_view_all(actor)):
             raise Denied("Нет доступа к заказу")
         attempts = [a for _, a in self.db.scan("attempts", order_id)]
         return order, attempts[::-1]
@@ -207,7 +210,7 @@ class RowBilling:
             self.db.put("orders", owner, sequence(2**63 - oid), brief)
 
     def orders(self, actor, *, limit=None):
-        owner = "all" if actor == self.staff.admin else actor
+        owner = "all" if self.can_view_all(actor) else actor
         return [r for _, r in self.db.scan("orders", owner, limit=limit)]
 
     def order_page(self, actor, month=None, page=0):
@@ -278,20 +281,60 @@ class RowBilling:
                  next_poll=self.clock() + delay, contract_conflict=int(conflict))
         self.save_attempt(order, a)
 
+    def cancel_target(self, actor, order, attempts):
+        if self.issuance_paused or any(a["state"] == "paid" for a in attempts):
+            return None
+        a = next((a for a in attempts if a["active"]), None)
+        if (not a or a["state"] != "waiting" or not a["number"] or not a["url"]
+                or a["contract_conflict"] or a["status_conflicts"] or self.clock() >= a["expires"]
+                or a.get("cancel_requested")):
+            return None
+        revision = None
+        if actor != self.staff.owner:
+            issuer = self.db.get("access", "issuers", actor)
+            if actor != order["trainer"] or not issuer or not issuer["enabled"]:
+                return None
+            revision = issuer["revision"]
+        return dict(attempt=a["id"], number=a["number"], amount=order["amount"],
+                    trainer=order["trainer"], revision=revision)
+
+    def request_cancel(self, actor, order, attempts, target):
+        if not target or target != self.cancel_target(actor, order, attempts):
+            return  # A newer status or a different actor may have resolved it already.
+        # Share the status lease with both the timer and manual refresh.
+        check = self.claim_poll("status", order["id"], target["attempt"], for_cancel=True)
+        if check:
+            self.effect = dict(check, kind="cancel", target=target)
+
+    def claim_cancel(self, actor, effect, result, history):
+        order, attempts = self.details(actor, effect["order_id"])
+        if result[0] != "waiting" or effect["target"] != self.cancel_target(actor, order, attempts):
+            self.finish_poll(effect, result, history)
+            return False
+        a = next(a for a in attempts if a["id"] == effect["attempt"])
+        if a["next_poll"] != effect["row"]["next_poll"] or a["next_poll"] <= self.clock():
+            return False
+        # Reserve the one POST and retire the link atomically. Older readers
+        # also keep a pending bill without a URL in review after rollback.
+        a.update(cancel_requested=True, state="review", code=None, url=None)
+        self.save_attempt(order, a)
+        return True
+
     def refresh(self, actor, order, attempts, attempt_id):
-        if actor != order["trainer"]:
+        if actor not in (order["trainer"], self.staff.owner):
             raise Denied("Доступ к счёту закрыт")
         if any(a["active"] and a["id"] == attempt_id for a in attempts):
             self.effect = self.claim_poll("status", order["id"], attempt_id)
 
-    def claim_poll(self, kind, oid, aid):
+    def claim_poll(self, kind, oid, aid, *, for_cancel=False):
         a = self.db.get("attempts", oid, sequence(aid))
         now = self.clock()
-        if not a or queue(a) != kind or a["next_poll"] > now:
+        if not a or queue(a) != kind or (a["next_poll"] > now and (not for_cancel or a.get("polling"))):
             return
         order = self.db.get("orders", "id", oid)
         self.db.delete("schedule", kind, schedule_key(a))
         a["next_poll"] = now + 65
+        a["polling"] = True
         self.db.put("schedule", kind, schedule_key(a), [oid, aid])
         self.db.put("attempts", oid, sequence(aid), a)
         return dict(kind=kind, attempt=aid, order_id=oid, row=dict(a, amount=order["amount"]))
@@ -301,6 +344,7 @@ class RowBilling:
         a = self.db.get("attempts", oid, sequence(aid))
         if not a or queue(a) != effect["kind"] or a["next_poll"] != effect["row"]["next_poll"]:
             return
+        a.pop("polling", None)
         if effect["kind"] == "history":
             if result is None:
                 return
@@ -308,6 +352,8 @@ class RowBilling:
             a.update(paid_at=paid, history_day=day, history_offset=offset, next_poll=retry)
         else:
             state, code, conflicts, delay, finished, _ = result
+            if a.get("cancel_requested") and state == "waiting":
+                state = "review"
             a.update(state=state, code=code, status_conflicts=conflicts, delay=delay, next_poll=finished + delay)
             if state == "paid":
                 a.update(paid_at=a["notice_paid_at"], confirmed_at=int(finished))
