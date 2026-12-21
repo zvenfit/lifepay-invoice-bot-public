@@ -399,8 +399,9 @@ class Chat:
             return screen(title, lines, [button(CANCEL_LABEL, "cancel_bill", dict(ref, cancel_target=target)),
                                          button("‹ Назад", "open", ref)],
                           order={"id": order_id}, cancel_target=target)
-        status = status_mark(a, self.b.clock())[1] if a else STATE["draft"]
-        lines = ["Оплата: "+status]
+        now = self.b.clock()
+        status = status_mark(a, now)[1] if a else STATE["draft"]
+        lines = [] if status == ORDER_MARKS["expired"][1] else ["Оплата: " + status]
         if a and a.get("cancel_requested") and state in ("review", "unknown"):
             lines.append("Отмена не подтверждена. Обновите статус перед дальнейшими действиями.")
         if order["note"] and order["trainer"] == actor:
@@ -411,7 +412,7 @@ class Chat:
                 lines.append("Номер LIFE PAY: "+a["number"])
             if a["code"] is not None and actor == self.b.staff.admin:
                 lines.append(f"Код статуса: {a['code']}")
-            if self.b.clock() >= a["expires"] and state != "paid":
+            if now >= a["expires"] and state != "paid":
                 lines.append("Срок ссылки истёк. Проверьте результат оплаты.")
             if state=="paid" or a["receipt"]!="pending":
                 lines.append("Чек: "+RECEIPTS[a["receipt"]])
@@ -421,9 +422,9 @@ class Chat:
             for old in history:
                 if not a or old["id"] != a["id"]:
                     lines.append(f"Попытка {old['id']} · {old['number'] or 'номер неизвестен'} · "
-                                 + STATE[old["state"]])
+                                 + status_mark(old, now)[1])
         options = []
-        active_link = bool(a and a["url"] and state=="waiting" and self.b.clock()<a["expires"])
+        active_link = bool(a and a["url"] and state=="waiting" and now < a["expires"])
         own_issuer = order["trainer"] == actor and self.b.issuer_status(actor)
         issuing = own_issuer and self.b.can_issue_order(actor, order)
         can_copy = bool(active_link and own_issuer and (not self.b.issuance_paused or issuing))
@@ -441,8 +442,10 @@ class Chat:
                     confirmation = True
             if can_copy:
                 options.append(button("Скопировать ссылку","copy",ref,copy=True))
-        if a and state != "paid" and (actor == order["trainer"] or
-                                      (actor == self.b.staff.owner and hasattr(self.b, "refresh"))):
+        can_refresh = actor == order["trainer"] and state != "paid"
+        if a and hasattr(self.b, "can_refresh"):
+            can_refresh = self.b.can_refresh(actor, order, a)
+        if a and can_refresh:
             options.append(button("Обновить статус", "open", {**ref, "refresh": a["id"]}))
         if target:
             options.append(button(CANCEL_OFFER_LABEL, "open", dict(ref, cancel_target=target)))

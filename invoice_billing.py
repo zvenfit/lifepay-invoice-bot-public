@@ -189,9 +189,12 @@ class RowBilling:
     def can_view_all(self, actor):
         return actor in (self.staff.admin, self.staff.owner)
 
+    def can_view_order(self, actor, order):
+        return actor == order["trainer"] or self.can_view_all(actor)
+
     def details(self, actor, order_id):
         order = self.db.get("orders", "id", order_id)
-        if order is None or (actor != order["trainer"] and not self.can_view_all(actor)):
+        if order is None or not self.can_view_order(actor, order):
             raise Denied("Нет доступа к заказу")
         attempts = [a for _, a in self.db.scan("attempts", order_id)]
         return order, attempts[::-1]
@@ -320,8 +323,11 @@ class RowBilling:
         self.save_attempt(order, a)
         return True
 
+    def can_refresh(self, actor, order, attempt):
+        return self.can_view_order(actor, order) and attempt["active"] and queue(attempt) == "status"
+
     def refresh(self, actor, order, attempts, attempt_id):
-        if actor not in (order["trainer"], self.staff.owner):
+        if not self.can_view_order(actor, order):
             raise Denied("Доступ к счёту закрыт")
         if any(a["active"] and a["id"] == attempt_id for a in attempts):
             self.effect = self.claim_poll("status", order["id"], attempt_id)

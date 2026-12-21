@@ -116,7 +116,7 @@ class DemoAcceptance(unittest.TestCase):
         self.assertEqual(nov["report"], "Ноябрь 2026 · Оплачено по ссылкам тренера — 340 ₽")
         self.assertEqual(nov["text"][1], "Счетов в списке: 5")
         joined = "\n".join(nov["text"][2:])
-        for status in ("Выставлен 30.11.2026 · Оплата 30.11.2026", "⌛ Счёт №2", "❌ Счёт №3",
+        for status in ("Выставлен 30.11.2026 · Оплата 30.11.2026", "🛑 Счёт №2", "❌ Счёт №3",
                        "🚫 Счёт №4", "Оплата 01.12.2026 · В итоге за декабрь"):
             self.assertIn(status, joined)
         for row in nov["text"][2:]:
@@ -347,7 +347,7 @@ class DemoAcceptance(unittest.TestCase):
         self.tick(3601)
         expired = next(b for b in self.act(TRAINER,"orders")["buttons"]
                        if b["params"].get("order_id")==processing["id"])
-        self.assertEqual(expired["order_row"]["icon"], "⌛")
+        self.assertEqual(expired["order_row"]["icon"], "🛑")
         legend = self.press(TRAINER, next(b for b in listing["buttons"] if b["params"].get("legend")))
         self.assertTrue(self.press(TRAINER, legend["buttons"][0])["order_list"])
 
@@ -373,7 +373,7 @@ class DemoAcceptance(unittest.TestCase):
         self.tick(3601)
         expired = next(b for b in self.act(TRAINER,"orders")["buttons"]
                        if b["params"].get("order_id")==processing["id"])
-        self.assertEqual(expired["order_row"]["icon"], "⌛")
+        self.assertEqual(expired["order_row"]["icon"], "🛑")
         legend = self.press(TRAINER, next(b for b in listing["buttons"] if b["params"].get("legend")))
         self.assertTrue(self.press(TRAINER, legend["buttons"][0])["order_list"])
 

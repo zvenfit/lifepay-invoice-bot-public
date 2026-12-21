@@ -42,10 +42,15 @@ class Dialogue(TelegramBot):
                     field = "cancel_target" if row[0]["text"] == CANCEL_LABEL else "cancel_offer"
                     payload["_cancel_row"] = [index, rows.pop(index), field, result[field]]
                     break
-        if result.get("order_list") and actor == self.chat.b.staff.owner and not payload["_admin"]:
-            # "orders" also permits an issuer's own list. Use the owner-only
-            # permission understood by previous rows-v1 releases on redelivery.
-            payload["_gate"] = ["issuer_access", {}]
+        if result.get("trainer_home"):
+            payload["_trainer_home"] = True
+        if result.get("order_list"):
+            # The trainer's home screen also uses the "orders" permission.
+            payload["_order_list"] = payload["_gate"][1]
+            if actor == self.chat.b.staff.owner and not payload["_admin"]:
+                # "orders" also permits an issuer's own list. Use the owner-only
+                # permission understood by previous rows-v1 releases on redelivery.
+                payload["_gate"] = ["issuer_access", {}]
         return payload
 
     def render_button(self, db, actor, option, now, digest):
@@ -317,6 +322,9 @@ class Runtime:
                     db.put(*cursor, {"uid": uid, "expires_at": expires})
                 if b.effect:
                     record.update(order=b.effect["order_id"], issuing=b.effect["kind"] == "create")
+                    if spec:
+                        record["list_origin"] = {k: v for k, v in spec["params"].items()
+                                                 if k in ("list_month", "list_page")}
             record["pending"] = bool(payload or b.effect)
             if payload:
                 record["payload"] = payload
@@ -352,9 +360,16 @@ class Runtime:
         try:
             if payload.get("_admin") and actor != self.config.staff.admin:
                 raise Denied()
+            if payload.get("_trainer_home"):
+                home = bot.home(actor, show_id=True)
+                return bot.render(db, actor, payload["message_id"], home, self.clock())
             if gate:
                 action, params = gate
                 result = bot.screen_for(actor, action, params, None)
+                if "_order_list" in payload:
+                    if action == "issuer_access":
+                        result = bot.screen_for(actor, "orders", payload["_order_list"], None)
+                    return bot.render(db, actor, payload["message_id"], result, self.clock())
                 if action == "report" and bot.message_text(result) != payload["text"]:
                     return bot.render(db, actor, payload["message_id"], result, self.clock())
         except AccessRequired:
@@ -366,7 +381,8 @@ class Runtime:
 
     def order_reply(self, bot, db, actor, mid, record):
         try:
-            result = bot.screen_for(actor, "open", {"order_id": record["order"]}, None)
+            params = {"order_id": record["order"], **record.get("list_origin", {})}
+            result = bot.screen_for(actor, "open", params, None)
         except Denied:
             # Access may change while LIFE PAY is responding or before a retry.
             result = bot.home(actor, show_id=True)
@@ -440,9 +456,9 @@ class Runtime:
             if action == "open":
                 return self.payment_card(db, saved)
             billing = RowBilling(db, self.config, self.clock)
-            # The click already built the screen. Reuse it without scanning order
-            # history again if the issuer still has access at edit time.
-            if not send and billing.issuer_status(actor):
+            # Admission already built the home screen. Only a fallback after
+            # a failed edit needs another render in the same invocation.
+            if (not send or (mid is None and saved.get("_trainer_home"))) and billing.issuer_status(actor):
                 return self.outgoing(saved), []
             checked = self.recheck(Dialogue(billing, self.api), db, saved)
             return self.outgoing(checked), []
