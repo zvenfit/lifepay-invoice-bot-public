@@ -11,6 +11,8 @@ from telegram_timing import measure
 RECEIPTS = {"pending":"Требует сверки", "printed":"Фискализация подтверждена",
             "manual_ok":"Проверен администратором", "problem":"Требует исправления"}
 CONFIRM_LABEL = "Получить ссылку"
+CANCEL_OFFER_LABEL = "Отменить счёт"
+CANCEL_LABEL = "Подтвердить отмену"
 REPORT_LABEL = "Отчёт за месяц"
 RECEIPT_LABELS = {"manual_ok": "Чек сверен", "problem": "Ошибка в чеке"}
 ACCESS_HINT = "Доступ выдаёт владелец ZvenFit."
@@ -63,6 +65,11 @@ def access_request(actor):
 class Chat:
     def __init__(self, billing):
         self.b = billing
+
+    def can_view_all(self, actor):
+        if hasattr(self.b, "can_view_all"):
+            return self.b.can_view_all(actor)
+        return actor == self.b.staff.admin
 
     def role_names(self):
         roles = {}
@@ -138,7 +145,7 @@ class Chat:
             require(actor, SIM)
             return self.sim_action(action,p)
         if action == "orders" or order_picker:
-            if actor != self.b.staff.admin and not issuer:
+            if not self.can_view_all(actor) and not issuer:
                 raise Denied("Нет доступа к счетам")
             if order_picker:
                 return self.period_picker(action, p, target="orders")
@@ -150,14 +157,14 @@ class Chat:
             return self.choices(actor, self.b.draft(actor, request_key=update.get("request_key")))
         if action == "approved_issue":
             return self.order_screen(actor, self.b.approved_order(actor, p.get("reference")))
-        if action in ("price","text","open","confirm","copy","choices","manual_receipt",
+        if action in ("price","text","open","confirm","cancel_bill","copy","choices","manual_receipt",
                       "attach","release","mock_email","reconcile_payment","simulate_paid"):
             if not self.b.browser_demo and action in ("attach", "release", "mock_email"):
                 raise Denied("Действие имитатора недоступно")
             if action in ("manual_receipt","attach","release","mock_email","reconcile_payment","simulate_paid"):
                 require(actor, self.b.staff.admin)
-            elif action == "open":
-                if actor != self.b.staff.admin and not issuer:
+            elif action in ("open", "cancel_bill"):
+                if not self.can_view_all(actor) and not issuer:
                     raise Denied("Нет доступа к счетам")
             elif not issuer:
                 raise Denied("Выставление ссылок отключено")
@@ -185,6 +192,10 @@ class Chat:
                 self.b.simulate_payment(actor, order_id, p.get("number"))
             if action == "confirm":
                 self.b.confirm(actor,order_id,p.get("generation",0))
+            if action == "cancel_bill":
+                if not hasattr(self.b, "request_cancel"):
+                    raise Denied("Отмена недоступна")
+                self.b.request_cancel(actor, order, attempts, p.get("cancel_target"))
             if action in ("attach","release"):
                 self.b.reconcile(order_id,action,p.get("number",""), expected_attempt_id=p.get("expected_attempt_id"))
             if action == "reconcile_payment":
@@ -207,7 +218,8 @@ class Chat:
                     self.b.require_issuance()
                     return self.choices(actor, order_id)
                 raise Denied("Выставление ссылок отключено")
-            result = self.order_screen(actor, order_id, paid_attempt_id=paid_attempt_id)
+            target = p.get("cancel_target") if action == "open" else None
+            result = self.order_screen(actor, order_id, paid_attempt_id=paid_attempt_id, cancel_target=target)
             origin = {key: p[key] for key in ("list_month", "list_page") if key in p}
             for option in result["buttons"]:
                 if option["action"] == "orders":
@@ -261,6 +273,8 @@ class Chat:
             message.append("Выставление счетов приостановлено до сверки.")
         if actor == self.b.staff.admin:
             options.append(button("Счета на сверку", "orders"))
+        elif self.can_view_all(actor):
+            options.append(button("Все счета", "orders"))
         elif issuer:
             now = self.b.clock()
             recent = [order_button(row, actor, now, {}) for row in self.b.orders(actor, limit=3)]
@@ -361,10 +375,12 @@ class Chat:
         else:
             caption = "За этот месяц счетов нет." if month else "Пока нет счетов."
         options.append(button("В меню", "home"))
-        return screen("Мои счета" if actor != self.b.staff.admin else "Сверка счетов",
-                      [caption], options, order_list=True, list_page=page)
+        title = "Все счета" if self.can_view_all(actor) else "Мои счета"
+        if actor == self.b.staff.admin:
+            title = "Сверка счетов"
+        return screen(title, [caption], options, order_list=True, list_page=page)
 
-    def order_screen(self, actor, order_id, *, paid_attempt_id=None):
+    def order_screen(self, actor, order_id, *, paid_attempt_id=None, cancel_target=None):
         order, history = self.b.details(actor, order_id)
         # Preserve evidence if a previously closed attempt is confirmed late.
         active = next((a for a in history if a["active"]), None)
@@ -376,17 +392,27 @@ class Chat:
         state = a["state"] if a else "draft"
         ref = {"order_id":order_id}
         title = f"{order_number(order_id)} · {rubles(order['amount'])}"
-        status = status_mark(a, self.b.clock())[1] if a else STATE["draft"]
-        lines = ["Оплата: "+status]
-        if order["note"] and (actor != self.b.staff.admin or order["trainer"] == actor):
+        target = self.b.cancel_target(actor, order, history) if hasattr(self.b, "cancel_target") else None
+        if cancel_target is not None and cancel_target == target:
+            lines = [f"Номер LIFE PAY · {target['number']}", f"Сотрудник · ID {order['trainer']}",
+                     "", "Отменить счёт? После отмены оплатить по ссылке будет нельзя."]
+            return screen(title, lines, [button(CANCEL_LABEL, "cancel_bill", dict(ref, cancel_target=target)),
+                                         button("‹ Назад", "open", ref)],
+                          order={"id": order_id}, cancel_target=target)
+        now = self.b.clock()
+        status = status_mark(a, now)[1] if a else STATE["draft"]
+        lines = [] if status == ORDER_MARKS["expired"][1] else ["Оплата: " + status]
+        if a and a.get("cancel_requested") and state in ("review", "unknown"):
+            lines.append("Отмена не подтверждена. Обновите статус перед дальнейшими действиями.")
+        if order["note"] and order["trainer"] == actor:
             lines.append("Пометка: " + order["note"])
         if a:
             lines.append(" · ".join(bill_dates(a)))
-            if a["number"] and actor == self.b.staff.admin:
+            if a["number"] and self.can_view_all(actor):
                 lines.append("Номер LIFE PAY: "+a["number"])
             if a["code"] is not None and actor == self.b.staff.admin:
                 lines.append(f"Код статуса: {a['code']}")
-            if self.b.clock() >= a["expires"] and state != "paid":
+            if now >= a["expires"] and state != "paid":
                 lines.append("Срок ссылки истёк. Проверьте результат оплаты.")
             if state=="paid" or a["receipt"]!="pending":
                 lines.append("Чек: "+RECEIPTS[a["receipt"]])
@@ -396,9 +422,9 @@ class Chat:
             for old in history:
                 if not a or old["id"] != a["id"]:
                     lines.append(f"Попытка {old['id']} · {old['number'] or 'номер неизвестен'} · "
-                                 + STATE[old["state"]])
+                                 + status_mark(old, now)[1])
         options = []
-        active_link = bool(a and a["url"] and state=="waiting" and self.b.clock()<a["expires"])
+        active_link = bool(a and a["url"] and state=="waiting" and now < a["expires"])
         own_issuer = order["trainer"] == actor and self.b.issuer_status(actor)
         issuing = own_issuer and self.b.can_issue_order(actor, order)
         can_copy = bool(active_link and own_issuer and (not self.b.issuance_paused or issuing))
@@ -416,8 +442,13 @@ class Chat:
                     confirmation = True
             if can_copy:
                 options.append(button("Скопировать ссылку","copy",ref,copy=True))
-            if a and state != "paid":
-                options.append(button("Обновить статус", "open", {**ref, "refresh": a["id"]}))
+        can_refresh = actor == order["trainer"] and state != "paid"
+        if a and hasattr(self.b, "can_refresh"):
+            can_refresh = self.b.can_refresh(actor, order, a)
+        if a and can_refresh:
+            options.append(button("Обновить статус", "open", {**ref, "refresh": a["id"]}))
+        if target:
+            options.append(button(CANCEL_OFFER_LABEL, "open", dict(ref, cancel_target=target)))
         if actor == self.b.staff.admin and a:
             if self.b.rehearsal and admin_link:
                 options.append(button("Имитировать оплату", "simulate_paid", {**ref, "number": a["number"]}))
@@ -459,7 +490,7 @@ class Chat:
         else:
             lines.append(order["description"])
         return screen(title, lines, options, order=public, invoice_confirmation=confirmation,
-                      paid_attempt_id=paid_attempt_id)
+                      paid_attempt_id=paid_attempt_id, cancel_offer=target)
 
     def admin_action(self, order_id, action, p):
         with connection(self.b.path,write=True) as db:

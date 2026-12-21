@@ -30,7 +30,7 @@ STATE = {"draft": "К подтверждению", "review": "Нужна све�
 
 REPORT_MARKS = {"paid": ("✅", STATE["paid"]), "waiting": ("🕒", STATE["waiting"]),
                 "processing": ("🔄", "В обработке"), "failed": ("❌", STATE["failed"]),
-                "canceled": ("🚫", STATE["canceled"]), "expired": ("⌛", "Срок ссылки истёк"),
+                "canceled": ("🚫", STATE["canceled"]), "expired": ("🛑", "Срок ссылки истёк"),
                 "review": ("⚠️", STATE["review"]), "unknown": ("❔", STATE["unknown"])}
 
 ORDER_MARKS = {**REPORT_MARKS, "draft": ("📝", "Черновик")}
@@ -786,8 +786,9 @@ def month_bounds(month):
 
 def status_mark(row, now):
     state = row["state"] or "draft"
-    if state in ("waiting", "review") and row["code"] in (0, 15) and row["expires"] is not None and now >= row["expires"]:
-        return ORDER_MARKS["expired"]
+    if state == "waiting" or (state == "review" and row["code"] in (0, 15)):
+        if row["expires"] is not None and now >= row["expires"]:
+            return ORDER_MARKS["expired"]
     if state == "waiting" and row["code"] == 15:
         return ORDER_MARKS["processing"]
     return ORDER_MARKS[state]

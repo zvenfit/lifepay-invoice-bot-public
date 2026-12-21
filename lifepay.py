@@ -99,6 +99,11 @@ class LifePay:
             raise ProviderError("Не удалось прочитать журнал транзакций")
         return rows
 
+    def cancel(self, number):
+        if not isinstance(number, str) or _number(number) is None:
+            raise ProviderError("Некорректный номер счёта LIFE PAY")
+        self._data("POST", "/v1/bill/cancellation", {**self._credentials, "number": number})
+
     def status(self, number):
         if not isinstance(number, str) or _number(number) is None:
             raise ProviderError("Некорректный номер счёта LIFE PAY")

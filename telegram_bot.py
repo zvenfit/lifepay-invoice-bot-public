@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from billing import Denied, rubles
-from chat import (CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, AccessRequired,
+from chat import (CANCEL_LABEL, CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, AccessRequired,
                   access_request, button, field, screen)
 from database import connection
 from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
@@ -25,12 +25,12 @@ PAGE_SIZE = 8
 PRICE_FORM_ACTIONS = ("price", "invoice_price")
 CONFIRM_ACTIONS = ("confirm", "confirm_invoice")
 CARD_VERSION = "card-v2:"
-CARD_BUTTONS = {CONFIRM_LABEL, *RECEIPT_LABELS.values()}
+CARD_BUTTONS = {CONFIRM_LABEL, CANCEL_LABEL, *RECEIPT_LABELS.values()}
 ORDER_OPEN_KEYS = ("order_id", "paid_attempt_id", "list_page", "list_month")
-ACTIONS = {"home", "new", "approved_issue", "choices", "price", "orders", "open", "confirm", "copy",
+ACTIONS = {"home", "new", "approved_issue", "choices", "price", "orders", "open", "confirm", "copy", "cancel_bill",
            "report", "pick_month", "pick_year", "issuer_access", "set_issuer", "manual_receipt", "reconcile_payment", "simulate_paid"}
 ONE_SHOT = {"new", "approved_issue", *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS, "set_issuer", "manual_receipt", "reconcile_payment",
-            "field_skip", "field_cancel", "simulate_paid"}
+            "field_skip", "field_cancel", "simulate_paid", "cancel_bill"}
 MENU = button("В меню", "home")
 
 
@@ -382,6 +382,9 @@ class TelegramBot:
                     result = self.screen_for(actor, "choices", {"order_id": form["order_id"]}, None)
                     result["text"].insert(0, "Выберите сумму кнопкой.")
                     return result
+                if form and form["action"] == "cancel_bill":
+                    self.clear_form(db, actor)
+                    return self.home(actor, show_id=True)
                 if form is not None:
                     return self.accept_field(db, actor, form, text, False, now)
                 result = self.home(actor)
@@ -518,7 +521,7 @@ class TelegramBot:
         key = f"tg:{self.bot_id}:{button_key}" if action == "new" else None
         result = self.call_chat(actor, action, params, request_key=key)
         if action in ("new", "approved_issue", "price", "choices", "confirm", "open", "copy",
-                      "manual_receipt", "reconcile_payment", "simulate_paid"):
+                      "manual_receipt", "reconcile_payment", "simulate_paid", "cancel_bill"):
             order = result.get("order")
             if order:
                 ref = {"order_id": order["id"]}
@@ -530,6 +533,9 @@ class TelegramBot:
                 # the cards opened from it are the reconciliation interface.
                 result["_offer_link"] = result.get("invoice_confirmation") or action in ("approved_issue", "confirm", "copy") or (
                     action == "open" and actor != self.chat.b.staff.admin)
+                if result.get("cancel_target"):
+                    ref["cancel_target"] = result["cancel_target"]
+                    result["_offer_link"] = False
             result["buttons"] = [option for option in result["buttons"] if option["action"] != "copy"]
             if result["buttons"] and result["buttons"][-1]["action"] == "orders":
                 result["buttons"][-1] = [result["buttons"][-1], MENU]
@@ -610,7 +616,7 @@ class TelegramBot:
         elif action == "manual_receipt":
             params = {**params, "previous_receipt": CARD_VERSION + params["previous_receipt"]}
         spec = {"action": action, "params": params, "fields": fields}
-        if action in ("confirm", "manual_receipt"):
+        if action in ("confirm", "manual_receipt", "cancel_bill"):
             spec["card_digest"] = digest
         return spec
 
