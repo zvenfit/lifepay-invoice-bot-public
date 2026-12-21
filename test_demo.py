@@ -343,33 +343,10 @@ class DemoAcceptance(unittest.TestCase):
         self.assertEqual(first["label"], "✅ Счёт №1 · 340 ₽ · Вечер")
         self.assertEqual(first["order_row"]["dates"], ["Выставлен 28.11.2026","Оплата 28.11.2026"])
         self.assertTrue(self.press(TRAINER, first)["title"].startswith("Счёт №1 ·"))
-        self.assertTrue(all("Вечер" not in str(b) for b in self.act(ADMIN, "orders")["buttons"]))
-        self.tick(3601)
-        expired = next(b for b in self.act(TRAINER,"orders")["buttons"]
-                       if b["params"].get("order_id")==processing["id"])
-        self.assertEqual(expired["order_row"]["icon"], "🛑")
-        legend = self.press(TRAINER, next(b for b in listing["buttons"] if b["params"].get("legend")))
-        self.assertTrue(self.press(TRAINER, legend["buttons"][0])["order_list"])
-
-    def test_order_list_uses_report_marks_and_links_to_one_card_per_order(self):
-        settled = self.invoice(note="Вечер")
-        self.status(settled, 10, "2026-11-28T12:00")
-        pending, processing, failed, canceled = [self.invoice() for _ in range(4)]
-        self.status(processing, 15)
-        self.status(failed, 20)
-        self.status(canceled, 30)
-        draft = self.quote()["order"]
-        listing = self.act(TRAINER, "orders")
-        entries = [b for b in listing["buttons"] if b["action"] == "open"]
-        self.assertEqual(len(entries), 6)
-        icons = {b["params"]["order_id"]:b["order_row"]["icon"] for b in entries}
-        self.assertEqual([icons[o["id"]] for o in (settled,pending,processing,failed,canceled,draft)],
-                         ["✅", "🕒", "🔄", "❌", "🚫", "📝"])
-        first = next(b for b in entries if b["params"]["order_id"] == settled["id"])
-        self.assertEqual(first["label"], "✅ Счёт №1 · 340 ₽ · Вечер")
-        self.assertEqual(first["order_row"]["dates"], ["Выставлен 28.11.2026","Оплата 28.11.2026"])
-        self.assertTrue(self.press(TRAINER, first)["title"].startswith("Счёт №1 ·"))
-        self.assertTrue(all("Вечер" not in str(b) for b in self.act(ADMIN, "orders")["buttons"]))
+        admin_row = next(b for b in self.act(ADMIN, "orders")["buttons"]
+                         if b["params"].get("order_id") == settled["id"])
+        self.assertEqual(admin_row["order_row"]["note"], "Вечер")
+        self.assertIn("Пометка: Вечер", self.press(ADMIN, admin_row)["text"])
         self.tick(3601)
         expired = next(b for b in self.act(TRAINER,"orders")["buttons"]
                        if b["params"].get("order_id")==processing["id"])

@@ -144,7 +144,7 @@ class RowTests(unittest.TestCase):
         self.settings["admin_id"] = OTHER
         self.invoke(self.confirmation())
         self.invoke(self.telegram(OTHER))
-        self.invoke(self.telegram(OTHER, label="Счета на сверку"))
+        self.invoke(self.telegram(OTHER, label="Все счета"))
         self.invoke(self.telegram(OTHER, label=self.button(OTHER, "Счёт №1")))
         self.assertNotIn("Отменить счёт", str(self.api.last(OTHER)))
         self.invoke(self.telegram(OWNER))
@@ -166,7 +166,7 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(TRAINER, label="Отменить счёт"))
         confirm = self.telegram(TRAINER, label="Подтвердить отмену")
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
         self.invoke(self.telegram(OWNER, label="Отменить счёт"))
         other = self.telegram(OWNER, label="Подтвердить отмену")
@@ -256,7 +256,7 @@ class RowTests(unittest.TestCase):
             self.assertIn("Доступ выдаёт", self.api.last(TRAINER)["text"])
             self.assertNotIn("875 ₽", str(self.api.last(TRAINER)))
             self.invoke(self.telegram(OWNER))
-            self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+            self.invoke(self.telegram(OWNER, label="Все счета"))
             self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
             self.invoke(self.telegram(OWNER, label="Отменить счёт"))
             self.provider.paid.add("1")
@@ -286,7 +286,7 @@ class RowTests(unittest.TestCase):
             self.invoke(confirm)
             self.invoke(confirm)
             cancel.assert_called_once_with("1")
-        for actor, menu in ((OTHER, "Мои счета"), (OWNER, "Счета на сверку")):
+        for actor, menu in ((OTHER, "Мои счета"), (OWNER, "Все счета")):
             self.invoke(self.telegram(actor))
             self.invoke(self.telegram(actor, label=menu))
             self.invoke(self.telegram(actor, label=self.button(actor, "Счёт №1")))
@@ -312,7 +312,7 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(TRAINER, label="Отменить счёт"))
         confirm = self.telegram(TRAINER, label="Подтвердить отмену")
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
         self.invoke(self.telegram(OWNER, label="Отменить счёт"))
         owner_confirm = self.telegram(OWNER, label="Подтвердить отмену")
@@ -330,7 +330,7 @@ class RowTests(unittest.TestCase):
             self.now += 3601
             self.invoke(owner_confirm)
             self.invoke(self.telegram(OWNER))
-            self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+            self.invoke(self.telegram(OWNER, label="Все счета"))
             self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
             self.assertNotIn("Отменить счёт", str(self.api.last(OWNER)))
             status.assert_not_called()
@@ -400,7 +400,7 @@ class RowTests(unittest.TestCase):
         self.provider.paid.add("1")
         self.now += 60
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
         self.invoke(self.telegram(OWNER, label="Обновить статус"))
         self.invoke(event)
@@ -499,7 +499,7 @@ class RowTests(unittest.TestCase):
             create.assert_called_once()
         self.assertIn("Нужна сверка", self.api.last(TRAINER)["text"])
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №2")))
         self.assertNotIn("Обновить статус", str(self.api.last(OWNER)))
         self.invoke(self.telegram(OWNER))
@@ -552,6 +552,174 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OWNER, label="Обновить"))
         self.assertIn("875 ₽", self.api.last(OWNER)["text"])
 
+    def test_draft_note_visible_to_author_owner_and_reviewer_only(self):
+        self.settings.update(admin_id=MANAGER, issuance_paused=False)
+        self.switch("b" * 32, self.version)
+        self.invoke(self.telegram(OWNER))
+        for label in ("Кто может выставлять ссылки", "Разрешить по Telegram ID"):
+            self.invoke(self.telegram(OWNER, label=label))
+        self.invoke(self.telegram(OWNER, text=str(OTHER)))
+        self.invoke(self.telegram(OTHER))
+        for label in ("Новый счёт", "875 ₽"):
+            self.invoke(self.telegram(OTHER, label=label))
+        self.assertIn("Пометку увидят владелец и сверяющий.", self.api.last(OTHER)["text"])
+        self.invoke(self.telegram(OTHER, text="Утро"))
+
+        for actor, menu in ((OTHER, "Мои счета"), (OWNER, "Все счета"), (MANAGER, "Все счета")):
+            with self.subTest(actor=actor):
+                self.invoke(self.telegram(actor))
+                self.invoke(self.telegram(actor, label=menu))
+                label = self.button(actor, "Счёт №1")
+                self.assertIn("Утро", label)
+                self.invoke(self.telegram(actor, label=label))
+                card = self.api.last(actor)
+                self.assertIn("Пометка: Утро", card["text"])
+                self.assertEqual("Получить ссылку" in str(card["reply_markup"]), actor == OTHER)
+
+        self.invoke(self.telegram(TRAINER))
+        self.invoke(self.telegram(TRAINER, label="Мои счета"))
+        self.assertIn("Пока нет счетов", self.api.last(TRAINER)["text"])
+        self.assertNotIn("Утро", str(self.api.last(TRAINER)))
+        self.assertEqual(self.provider.creations, [])
+
+    def test_open_draft_refreshes_after_another_chat_issues_and_cancels(self):
+        self.settings["admin_id"] = MANAGER
+        issue = self.confirmation()
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor))
+            self.invoke(self.telegram(actor, label="Все счета"))
+            self.invoke(self.telegram(actor, label=self.button(actor, "Счёт №1")))
+            self.assertIn("К подтверждению", self.api.last(actor)["text"])
+            self.assertNotIn("Получить ссылку", str(self.api.last(actor)))
+        with patch.object(self.provider, "status", wraps=self.provider.status) as status:
+            self.invoke(self.telegram(OWNER, label="Обновить статус"))
+            self.assertIn("К подтверждению", self.api.last(OWNER)["text"])
+            self.invoke(issue)
+            self.now += 60
+            self.invoke(self.telegram(OWNER, label="Обновить статус"))
+            self.assertIn("Номер LIFE PAY: 1", self.api.last(OWNER)["text"])
+            self.assertIn("Отменить счёт", str(self.api.last(OWNER)))
+            status.assert_not_called()
+        with patch.object(self.provider, "cancel", create=True) as cancel, \
+                patch.object(self.provider, "status", side_effect=[{"status": 0, "number": "1"},
+                                                                   {"status": 30, "number": "1"}]) as read:
+            self.invoke(self.telegram(TRAINER, label="Отменить счёт"))
+            self.invoke(self.telegram(TRAINER, label="Подтвердить отмену"))
+            self.invoke(self.telegram(MANAGER, label="Обновить статус"))
+            self.assertIn("Отменён", self.api.last(MANAGER)["text"])
+            self.assertNotIn("Отменить счёт", str(self.api.last(MANAGER)))
+            self.assertEqual(read.call_count, 2)
+            cancel.assert_called_once_with("1")
+        self.assertEqual(len(self.provider.creations), 1)
+
+    def test_retried_draft_uses_issued_bill_buttons_on_first_click(self):
+        from datetime import datetime, timezone
+        from telegram_transport import TelegramAPIError
+        self.settings["admin_id"] = MANAGER
+        self.now = int(datetime(2030, 11, 12, 12, tzinfo=timezone.utc).timestamp())
+        issue = self.confirmation()
+        for _ in range(8):
+            self.invoke(self.telegram(TRAINER))
+            for label in ("Новый счёт", "875 ₽", "Без пометки"):
+                self.invoke(self.telegram(TRAINER, label=label))
+        retries = {}
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor))
+            for label in ("Все счета", "Все месяцы ▾", "Ноябрь", "Стр. 2 ›"):
+                self.invoke(self.telegram(actor, label=label))
+            self.invoke(self.telegram(actor, label=self.button(actor, "Счёт №1")))
+            retries[actor] = self.telegram(actor, label="Обновить статус")
+            self.api.failure = TelegramAPIError(503)
+            with self.assertRaises(TelegramAPIError):
+                self.invoke(retries[actor])
+
+        self.invoke(issue)
+        self.now += 60
+        self.provider.paid.add("1")
+        with patch.object(self.provider, "status", wraps=self.provider.status) as status:
+            for actor, event in retries.items():
+                self.invoke(event)
+                card = self.api.last(actor)
+                self.assertIn("Номер LIFE PAY: 1", card["text"])
+                self.assertNotIn(self.provider.link(1), str(card))
+                self.assertEqual("Отменить счёт" in str(card), actor == OWNER)
+                self.assertNotIn("Подтвердить отмену", str(card))
+            status.assert_not_called()
+            click = self.telegram(MANAGER, label="Обновить статус")
+            self.invoke(click)
+            self.invoke(click)
+            status.assert_called_once_with("1")
+        self.assertIn("Оплачено", self.api.last(MANAGER)["text"])
+        self.invoke(self.telegram(MANAGER, label="К списку счетов"))
+        listing = self.api.last(MANAGER)
+        self.assertIn("9–9 из 9", listing["text"])
+        self.assertIn("Ноябрь 2030 ▾", str(listing["reply_markup"]))
+        self.assertEqual(len(self.provider.creations), 1)
+
+    def test_refresh_during_issue_keeps_local_button_until_number_arrives(self):
+        self.settings["admin_id"] = MANAGER
+        issue = self.confirmation()
+        for actor in (OWNER, MANAGER):
+            self.invoke(self.telegram(actor))
+            self.invoke(self.telegram(actor, label="Все счета"))
+            self.invoke(self.telegram(actor, label=self.button(actor, "Счёт №1")))
+        create = self.provider.create
+
+        def while_issuing(body, claim):
+            for actor in (OWNER, MANAGER):
+                self.invoke(self.telegram(actor, label="Обновить статус"))
+                card = self.api.last(actor)
+                self.assertIn("Обновить статус", str(card["reply_markup"]))
+                self.assertNotIn("Номер LIFE PAY", card["text"])
+                self.assertNotIn("Получить ссылку", str(card))
+                self.assertNotIn("Отменить счёт", str(card))
+            return create(body, claim)
+
+        with patch.object(self.provider, "create", side_effect=while_issuing), \
+                patch.object(self.provider, "status", wraps=self.provider.status) as status:
+            self.invoke(issue)
+            self.now += 60
+            for actor in (OWNER, MANAGER):
+                self.invoke(self.telegram(actor, label="Обновить статус"))
+                card = self.api.last(actor)
+                self.assertIn("Номер LIFE PAY: 1", card["text"])
+                self.assertNotIn(self.provider.link(1), str(card))
+                self.assertEqual("Отменить счёт" in str(card), actor == OWNER)
+            status.assert_not_called()
+            self.invoke(self.telegram(OWNER, label="Обновить статус"))
+            status.assert_called_once_with("1")
+        self.assertEqual(len(self.provider.creations), 1)
+
+    def test_another_issue_cannot_keep_a_timed_out_draft_refreshable(self):
+        first = self.confirmation()
+        self.invoke(self.telegram(OWNER))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
+        self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
+        refresh = self.telegram(OWNER, label="Обновить статус")
+        with patch.object(self.provider, "create", side_effect=TimeoutError) as lost:
+            self.invoke(first)
+            lost.assert_called_once()
+
+        self.invoke(self.telegram(TRAINER))
+        for label in ("Новый счёт", "875 ₽", "Без пометки"):
+            self.invoke(self.telegram(TRAINER, label=label))
+        create = self.provider.create
+
+        def while_issuing_another_bill(body, claim):
+            self.invoke(refresh)
+            card = self.api.last(OWNER)
+            self.assertIn("Счёт №1", card["text"])
+            self.assertIn("Нужна сверка", card["text"])
+            self.assertNotIn("Обновить статус", str(card))
+            self.assertNotIn("Получить ссылку", str(card))
+            return create(body, claim)
+
+        with patch.object(self.provider, "create", side_effect=while_issuing_another_bill) as second, \
+                patch.object(self.provider, "status", wraps=self.provider.status) as status:
+            self.invoke(self.telegram(TRAINER, label="Получить ссылку"))
+            second.assert_called_once()
+            status.assert_not_called()
+
     def test_reviewer_refreshes_another_issuers_bill_only_on_request(self):
         self.settings["admin_id"] = MANAGER
         self.invoke(self.confirmation())
@@ -559,7 +727,8 @@ class RowTests(unittest.TestCase):
         self.provider.paid.add("1")
         with patch.object(self.provider, "status", wraps=self.provider.status) as status:
             self.invoke(self.telegram(MANAGER))
-            self.invoke(self.telegram(MANAGER, label="Счета на сверку"))
+            self.invoke(self.telegram(MANAGER, label="Все счета"))
+            self.assertEqual(self.api.last(MANAGER)["text"].splitlines()[0], "Все счета")
             self.invoke(self.telegram(MANAGER, label=self.button(MANAGER, "Счёт №1")))
             card = self.api.last(MANAGER)
             self.assertIn("Обновить статус", str(card["reply_markup"]))
@@ -588,7 +757,7 @@ class RowTests(unittest.TestCase):
             for label in ("Новый счёт", "875 ₽", "Без пометки", "Получить ссылку"):
                 self.invoke(self.telegram(TRAINER, label=label))
         self.invoke(self.telegram(MANAGER))
-        for label in ("Счета на сверку", "Все месяцы ▾", "Ноябрь", "Стр. 2 ›"):
+        for label in ("Все счета", "Все месяцы ▾", "Ноябрь", "Стр. 2 ›"):
             self.invoke(self.telegram(MANAGER, label=label))
         self.invoke(self.telegram(MANAGER, label=self.button(MANAGER, "Счёт №1")))
         self.now += 60
@@ -616,7 +785,7 @@ class RowTests(unittest.TestCase):
         self.now += 239
         pending = {}
         with patch.object(self.provider, "status", wraps=self.provider.status) as status:
-            for actor, menu in ((MANAGER, "Счета на сверку"), (OWNER, "Все счета"), (TRAINER, "Мои счета")):
+            for actor, menu in ((MANAGER, "Все счета"), (OWNER, "Все счета"), (TRAINER, "Мои счета")):
                 self.invoke(self.telegram(actor))
                 pending[actor] = self.telegram(actor, label=menu)
                 self.api.failure = TelegramAPIError(503)
@@ -684,7 +853,7 @@ class RowTests(unittest.TestCase):
         self.assertIn("🕒", self.button(TRAINER, "Счёт №1"))
         self.now += 1
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         bill = self.button(OWNER, "Счёт №1")
         self.assertIn("🛑", bill)
         self.invoke(self.telegram(OWNER, label=bill))
@@ -725,7 +894,7 @@ class RowTests(unittest.TestCase):
         case.invoke({"messages": [{"event_metadata": {"event_type": old.TIMER}}]})
         case.settings["issuance_paused"] = True
         case.invoke(case.telegram(OWNER))
-        case.invoke(case.telegram(OWNER, label="Счета на сверку"))
+        case.invoke(case.telegram(OWNER, label="Все счета"))
         paid = next(b["text"] for r in case.api.last(OWNER)["reply_markup"]["inline_keyboard"]
                     for b in r if "Счёт №1" in b["text"])
         case.invoke(case.telegram(OWNER, label=paid))
@@ -773,7 +942,7 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OWNER, label="Кто может выставлять ссылки"))
         self.assertIn("Разрешить · Менеджер", str(self.api.last(OWNER)))
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
         self.assertIn("Проверен администратором", self.api.last(OWNER)["text"])
         self.invoke(self.telegram(OWNER))
@@ -935,7 +1104,7 @@ class RowTests(unittest.TestCase):
         self.assertIn(f"Ваш Telegram ID — {TRAINER}", self.api.last(TRAINER)["text"])
         self.assertNotIn(self.provider.link(1), str(self.api.history))
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
         self.assertIn("Номер LIFE PAY: 1", self.api.last(OWNER)["text"])
         self.assertEqual(len(self.provider.creations), 1)
@@ -948,7 +1117,7 @@ class RowTests(unittest.TestCase):
         self.settings["issuance_paused"] = True
         self.switch("c"*32, self.version)
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
         self.assertIn("Требует сверки", self.api.last(OWNER)["text"])
         stale = self.telegram(OWNER, label="Ошибка в чеке")
@@ -1253,7 +1422,7 @@ class RowTests(unittest.TestCase):
         self.provider.paid.update(("1", "2"))
         self.invoke({"messages":[{}]})
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         for number in (1, 2):
             self.invoke(self.telegram(OWNER, label=self.button(OWNER, f"Счёт №{number}")))
             self.invoke(self.telegram(OWNER, label="Сверить дату платежа"))

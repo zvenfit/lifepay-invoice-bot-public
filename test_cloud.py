@@ -1549,7 +1549,7 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(self.stored_attempts(), [("paid", "1", "pending")])
         self.settings["issuance_paused"] = True
         self.invoke(self.telegram(OWNER))
-        self.invoke(self.telegram(OWNER, label="Счета на сверку"))
+        self.invoke(self.telegram(OWNER, label="Все счета"))
         keyboard = self.api.last(OWNER)["reply_markup"]["inline_keyboard"]
         paid = next(button["text"] for row in keyboard for button in row if "Счёт №1" in button["text"])
         self.invoke(self.telegram(OWNER, label=paid))

@@ -326,6 +326,12 @@ class RowBilling:
     def can_refresh(self, actor, order, attempt):
         return self.can_view_order(actor, order) and attempt["active"] and queue(attempt) == "status"
 
+    def issue_in_progress(self, order, attempt):
+        # A missing number also occurs after a lost response. Only the creating chat
+        # can still supply it, and only while it owns this attempt.
+        flight = self.db.get("control", "chat", order["trainer"])
+        return bool(flight and flight.get("issuing_attempt") == attempt["id"] and flight["until"] > self.clock())
+
     def refresh(self, actor, order, attempts, attempt_id):
         if not self.can_view_order(actor, order):
             raise Denied("Доступ к счёту закрыт")

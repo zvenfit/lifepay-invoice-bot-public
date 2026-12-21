@@ -157,7 +157,8 @@ class TelegramTest(unittest.TestCase):
         self.menu(TRAINER)
         self.click(TRAINER, "Новый счёт")
         self.click(TRAINER, "375 ₽")
-        self.send(TRAINER, "Я" * 80)
+        note = "Я" * 80
+        self.send(TRAINER, note)
         text = self.api.last(TRAINER)["text"]
         self.assertIn(description, text)
         self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
@@ -167,9 +168,13 @@ class TelegramTest(unittest.TestCase):
         self.provider.paid.add(str(self.provider.creations[0][1]))
         self.billing.sync()
         self.menu(OWNER)
-        self.click(OWNER, "Счета на сверку")
-        self.click(OWNER, "✅ Счёт №1 · 375 ₽")
+        self.click(OWNER, "Все счета")
+        label = next(b["text"] for b in self.buttons(OWNER) if "Счёт №1" in b["text"])
+        self.assertTrue(label.startswith("✅ Счёт №1 · 375 ₽ · Я"))
+        self.assertLessEqual(len(label), 80)
+        self.click(OWNER, label)
         text = self.api.last(OWNER)["text"]
+        self.assertIn(f"Пометка: {note}", text)
         for line in ("Оплата: Оплачено", "Номер LIFE PAY:", "Выставлен", "Чек: Требует сверки"):
             self.assertIn(line, text)
         self.click(OWNER, "Чек сверен")
@@ -297,7 +302,7 @@ class TelegramTest(unittest.TestCase):
                           VALUES(1, 0, 'later-test', 'paid', 10, ?, ?)""",
                        (int(self.now), int(self.now) + 600))
         self.menu(OWNER)
-        self.click(OWNER, "Счета на сверку")
+        self.click(OWNER, "Все счета")
         self.click(OWNER, "✅ Счёт №1 · 340 ₽")
         self.click(OWNER, "Чек · 1")
         self.click(OWNER, "Сверить дату платежа")
@@ -315,7 +320,7 @@ class TelegramTest(unittest.TestCase):
         self.provider.paid.add(str(self.provider.creations[0][1]))
         self.billing.sync()
         self.menu(OWNER)
-        self.click(OWNER, "Счета на сверку")
+        self.click(OWNER, "Все счета")
         self.click(OWNER, "✅ Счёт №1 · 375 ₽")
         old_button = self.button_key(OWNER, "Чек сверен")
         with connection(self.tg_path, write=True) as db:
@@ -693,7 +698,7 @@ class TelegramTest(unittest.TestCase):
     def test_admin_reconciliation_fields_and_stale_text(self):
         self.bill(TRAINER)
         self.menu(OWNER)
-        self.click(OWNER, "Счета на сверку")
+        self.click(OWNER, "Все счета")
         self.click(OWNER, self.first_bill(OWNER))
         self.assertNotIn("Скопировать ссылку", [option["text"] for option in self.buttons(OWNER)])
         self.assertNotIn(self.provider.link(1), self.api.last(OWNER)["text"])
@@ -701,7 +706,7 @@ class TelegramTest(unittest.TestCase):
         self.now += 60
         self.billing.poll()
         self.menu(OWNER)
-        self.click(OWNER, "Счета на сверку")
+        self.click(OWNER, "Все счета")
         self.click(OWNER, self.first_bill(OWNER))
         self.assertNotIn("Скопировать ссылку", [option["text"] for option in self.buttons(OWNER)])
         self.click(OWNER, "Сверить дату платежа")
@@ -803,7 +808,7 @@ class TelegramTest(unittest.TestCase):
         self.bill(TRAINER)
         self.billing.set_issuer(OWNER, OWNER, True)
         self.menu(OWNER)
-        event = self.update(OWNER, button_key=self.button_key(OWNER, "Счета на сверку"))
+        event = self.update(OWNER, button_key=self.button_key(OWNER, "Все счета"))
         self.api.failure = TelegramAPIError(None)
         with self.assertRaises(TelegramAPIError):
             self.bot.process_update(event)

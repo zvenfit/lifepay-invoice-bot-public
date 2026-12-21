@@ -476,7 +476,8 @@ class TelegramBot:
         if action == "reconcile_payment":
             lines.append("Номер LIFE PAY — " + params["number"])
         lines.append({
-            "note": "Введите пометку о занятии до 80 символов или нажмите «Без пометки».",
+            "note": ("Введите пометку о занятии до 80 символов или нажмите «Без пометки».\n"
+                     "Пометку увидят владелец и сверяющий."),
             "user_id": "Введите числовой Telegram ID сотрудника. Его можно узнать командой /start.",
             "amount": "Введите сумму в рублях, например 340.00.",
             "paid_at": "Введите дату и время из истории платежей с часовым поясом, например 2026-11-28 14:30:00+03:00.",
@@ -525,6 +526,8 @@ class TelegramBot:
             order = result.get("order")
             if order:
                 ref = {"order_id": order["id"]}
+                if result.get("local_refresh"):
+                    ref.update({k: params[k] for k in ("list_month", "list_page") if k in params})
                 if result.get("paid_attempt_id") is not None:
                     ref["paid_attempt_id"] = result["paid_attempt_id"]
                 result["_gate"] = ["open", ref]

@@ -147,8 +147,9 @@ class ClubAcceptance(unittest.TestCase):
                 self.assertNotEqual(*links)
                 check_totals("0", ("🕒", "🕒"))
                 self.emit(owner, "/start")
-                self.press(owner, "Счета на сверку")
-                self.press(owner, "🕒 Счёт №1 · 875 ₽")
+                self.press(owner, "Все счета")
+                card = self.press(owner, "🕒 Счёт №1 · 875 ₽ · Утро")
+                self.assertIn("Пометка: Утро", card["text"])
                 pay_token = next(b["callback_data"] for b in buttons(owner) if b["text"] == "Имитировать оплату")
                 return
 
@@ -173,8 +174,8 @@ class ClubAcceptance(unittest.TestCase):
                 self.bot.call_chat(owner, "simulate_paid", {"order_id": 2, "number": links[0].split("/")[-1]})
             self.assertEqual(chat.b.details(self.trainer, 2)[1][0]["state"], "waiting")
             self.emit(owner, "/start")
-            self.press(owner, "Счета на сверку")
-            self.press(owner, "🕒 Счёт №2 · 875 ₽")
+            self.press(owner, "Все счета")
+            self.press(owner, "🕒 Счёт №2 · 875 ₽ · Вечер")
             self.press(owner, "Имитировать оплату")
             check_totals("1 750", ("✅", "✅"))
 
