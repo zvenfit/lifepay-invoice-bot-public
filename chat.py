@@ -24,10 +24,10 @@ def button(label, action, params=None, **opts):
     return {"label":label, "action":action, "params":params or {}, **opts}
 
 
-def order_button(row, actor, now, origin):
+def order_button(row, now, origin):
     icon, status = status_mark(row, now)
     number, amount = order_number(row["id"]), rubles(row["amount"])
-    note = row["note"] if row["trainer"] == actor else ""
+    note = row["note"]
     label = f"{icon} {number} · {amount}" + (f" · {note}" if note else "")
     return button(label, "open", {"order_id": row["id"], **origin},
                   order_row={"number": number, "amount": amount, "note": note,
@@ -271,13 +271,11 @@ class Chat:
             message.append("Согласована одна попытка выставления этого счёта.")
         elif issuer:
             message.append("Выставление счетов приостановлено до сверки.")
-        if actor == self.b.staff.admin:
-            options.append(button("Счета на сверку", "orders"))
-        elif self.can_view_all(actor):
+        if self.can_view_all(actor):
             options.append(button("Все счета", "orders"))
         elif issuer:
             now = self.b.clock()
-            recent = [order_button(row, actor, now, {}) for row in self.b.orders(actor, limit=3)]
+            recent = [order_button(row, now, {}) for row in self.b.orders(actor, limit=3)]
             options.extend(recent)
             if recent:
                 message.append("Последние счета")
@@ -362,7 +360,7 @@ class Chat:
         origin = {"list_page": page, **({"list_month": month} if month else {})}
         now = self.b.clock()
         for row in result["rows"]:
-            options.append(order_button(row, actor, now, origin))
+            options.append(order_button(row, now, origin))
         first = page * ORDER_PAGE_SIZE + 1
         last = first + len(result["rows"]) - 1
         if page > 0:
@@ -376,8 +374,6 @@ class Chat:
             caption = "За этот месяц счетов нет." if month else "Пока нет счетов."
         options.append(button("В меню", "home"))
         title = "Все счета" if self.can_view_all(actor) else "Мои счета"
-        if actor == self.b.staff.admin:
-            title = "Сверка счетов"
         return screen(title, [caption], options, order_list=True, list_page=page)
 
     def order_screen(self, actor, order_id, *, paid_attempt_id=None, cancel_target=None):
@@ -404,7 +400,7 @@ class Chat:
         lines = [] if status == ORDER_MARKS["expired"][1] else ["Оплата: " + status]
         if a and a.get("cancel_requested") and state in ("review", "unknown"):
             lines.append("Отмена не подтверждена. Обновите статус перед дальнейшими действиями.")
-        if order["note"] and order["trainer"] == actor:
+        if order["note"]:
             lines.append("Пометка: " + order["note"])
         if a:
             lines.append(" · ".join(bill_dates(a)))
@@ -445,8 +441,13 @@ class Chat:
         can_refresh = actor == order["trainer"] and state != "paid"
         if a and hasattr(self.b, "can_refresh"):
             can_refresh = self.b.can_refresh(actor, order, a)
+        local_refresh = actor != order["trainer"] and self.can_view_all(actor) and (
+            not a or (not a["number"] and hasattr(self.b, "issue_in_progress")
+                      and self.b.issue_in_progress(order, a)))
         if a and can_refresh:
             options.append(button("Обновить статус", "open", {**ref, "refresh": a["id"]}))
+        elif local_refresh:
+            options.append(button("Обновить статус", "open", ref))
         if target:
             options.append(button(CANCEL_OFFER_LABEL, "open", dict(ref, cancel_target=target)))
         if actor == self.b.staff.admin and a:
@@ -490,7 +491,7 @@ class Chat:
         else:
             lines.append(order["description"])
         return screen(title, lines, options, order=public, invoice_confirmation=confirmation,
-                      paid_attempt_id=paid_attempt_id, cancel_offer=target)
+                      paid_attempt_id=paid_attempt_id, cancel_offer=target, local_refresh=local_refresh)
 
     def admin_action(self, order_id, action, p):
         with connection(self.b.path,write=True) as db:

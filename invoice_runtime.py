@@ -44,6 +44,8 @@ class Dialogue(TelegramBot):
                     break
         if result.get("trainer_home"):
             payload["_trainer_home"] = True
+        if result.get("local_refresh"):
+            payload["_local_refresh"] = True
         if result.get("order_list"):
             # The trainer's home screen also uses the "orders" permission.
             payload["_order_list"] = payload["_gate"][1]
@@ -331,7 +333,10 @@ class Runtime:
             db.put(*update, record)
             if not record["pending"]:
                 return None, record["stale"]
-            db.put(*lock, {"owner": self.owner, "until": now + 65})
+            flight = {"owner": self.owner, "until": now + 65}
+            if b.effect and b.effect["kind"] == "create":
+                flight["issuing_attempt"] = b.effect["attempt"]
+            db.put(*lock, flight)
             return (payload, b.effect), False
 
         # Only admission is retried. The event, attempt and chat lock commit together.
@@ -402,7 +407,11 @@ class Runtime:
         try:
             if saved.get("_admin") and actor != self.config.staff.admin:
                 raise Denied()
-            current = bot.call_chat(actor, "open", params)
+            current = bot.screen_for(actor, "open", params, None)
+            # The author may have issued the bill between preparing this draft and delivery.
+            if saved.get("_local_refresh") and not current.get("local_refresh"):
+                saved = bot.render(db, actor, saved["message_id"], current, self.clock())
+                payload = self.outgoing(saved)
             payload["text"] = bot.message_text(current)
             if saved.get("_cancel_row"):
                 index, row, field, target = saved["_cancel_row"]
