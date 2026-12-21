@@ -23,6 +23,7 @@ OPERATIONS = "https://operation.api.cloud.yandex.net/operations"
 CREATE_VERSION_METADATA = "type.googleapis.com/yandex.cloud.serverless.functions.v1.CreateFunctionVersionMetadata"
 RUNTIME_SECRET_KEYS = ("ZVENFIT_CLOUD_CONFIG", "ZVENFIT_TELEGRAM_BOT_TOKEN",
                        "ZVENFIT_LIFEPAY_LOGIN", "ZVENFIT_LIFEPAY_API_KEY")
+CANDIDATE = "candidate"
 ISSUANCE_MODES = ("paused", "one-time", "open")
 RETRY_DELAYS = (2, 5)
 MAX_THROTTLE_DELAY = 30
@@ -166,7 +167,7 @@ def function_targets(value):
 def verify_pinned_triggers(folder, function_id, versions, token):
     # Creating a version automatically moves $latest, even before our health check.
     pinned = {tag for version in versions if version.get("status") == "ACTIVE"
-              for tag in version.get("tags", []) if tag.startswith("release-")}
+              for tag in (version.get("tags") or []) if tag == "live" or re.fullmatch(r"release-[0-9a-f]{32}", tag)}
     for api in ("v1", "v2"):
         page = {"folderId": folder, "pageSize": "100"}
         while True:
@@ -190,43 +191,56 @@ def list_versions(function_id, token):
         page["pageToken"] = result["nextPageToken"]
 
 
-def version_by_tag(function_id, tag, token):
-    query = urlencode({"functionId": function_id, "tag": tag})
-    return request(f"{FUNCTIONS}/versions:byTag?{query}", token=token, missing_ok=True,
-                   stage="Чтение версии по тегу")
+def candidate_version(function_id, token):
+    query = urlencode({"functionId": function_id, "tag": CANDIDATE})
+    version = request(f"{FUNCTIONS}/versions:byTag?{query}", token=token, missing_ok=True,
+                      stage="Чтение версии по тегу")
+    if version is not None and (not version.get("id") or version.get("functionId") != function_id
+                                or version.get("status") != "ACTIVE" or CANDIDATE not in (version.get("tags") or [])):
+        raise DeploymentError("Не подтверждена активная версия candidate")
+    return version
 
 
-def version_creation_key(function_id, tag, token, deploy_account, known_ids):
+def operation_time(operation):
+    stamp = operation.get("createdAt")
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z", stamp) if isinstance(stamp, str) else None
+    if not match:
+        raise DeploymentError("Операция создания версии требует сверки. Не подтверждено время")
+    return match[1] + (match[2] or "").ljust(9, "0")
+
+
+def version_creation_key(function_id, reference, token, deploy_account, known_ids):
     resource = f"{FUNCTIONS}/functions/{function_id}"
     page = {"pageSize": "100"}
     latest = None
     latest_time = ""
     ambiguous = False
+    newest_visible = newest_missing = ""
     while True:
         result = request(f"{resource}/operations?" + urlencode(page), token=token,
                          stage="Чтение операций создания версии")
         for operation in result.get("operations", []):
-            if (operation.get("metadata") or {}).get("@type") != CREATE_VERSION_METADATA:
+            metadata = operation.get("metadata") or {}
+            if metadata.get("@type") != CREATE_VERSION_METADATA:
                 continue
             if operation.get("createdBy") != deploy_account:
                 raise DeploymentError("В истории функции обнаружена операция создания версии с другим инициатором")
-            # A completed release on this same function is normal. The operation
-            # list may omit the response body, but metadata carries the version ID.
-            if (operation.get("done") is True and "error" not in operation
-                    and operation["metadata"].get("functionVersionId") in known_ids):
+            # Moving candidate can leave old versions untagged and subject to GC.
+            # A missing latest creation still blocks another write.
+            version_id = metadata.get("functionVersionId")
+            if operation.get("done") is True and "error" not in operation and version_id:
+                if version_id not in known_ids:
+                    newest_missing = max(newest_missing, operation_time(operation))
+                elif operation.get("createdAt"):
+                    newest_visible = max(newest_visible, operation_time(operation))
                 continue
             error = operation.get("error")
             if (operation.get("done") is not True or "response" in operation or not isinstance(error, dict)
                     or type(error.get("code")) is not int or error["code"] <= 0):
                 raise DeploymentError("Операция создания версии требует сверки. Повторите проверку позже")
-            created_at = operation.get("createdAt")
-            if not isinstance(created_at, str) or not isinstance(operation.get("id"), str) or not operation["id"]:
+            if not isinstance(operation.get("id"), str) or not operation["id"]:
                 raise DeploymentError("Не удалось определить последнюю операцию создания версии")
-            created = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z",
-                                   created_at)
-            if not created:
-                raise DeploymentError("Не удалось определить последнюю операцию создания версии")
-            order = created[1] + (created[2] or "").ljust(9, "0")
+            order = operation_time(operation)
             if order > latest_time:
                 latest, latest_time, ambiguous = operation, order, False
             elif order == latest_time and operation["id"] != latest["id"]:
@@ -235,7 +249,9 @@ def version_creation_key(function_id, tag, token, deploy_account, known_ids):
             break
         page["pageToken"] = result["nextPageToken"]
 
-    identity = f"{resource}/versions/{tag}"
+    if newest_missing and newest_missing >= newest_visible:
+        raise DeploymentError("Операция создания версии требует сверки. Повторите проверку позже")
+    identity = f"{resource}/versions/{reference}"
     if ambiguous:
         raise DeploymentError("Не удалось определить последнюю операцию создания версии")
     if latest is not None:
@@ -245,42 +261,27 @@ def version_creation_key(function_id, tag, token, deploy_account, known_ids):
 
 
 def select_candidate(function_id, description, environment, versions, token, expected_reference=None):
-    # The release tag must survive a lost create response. Only non-secret inputs
-    # and the IDs of earlier builds of the same package enter its derivation.
-    previous = []
-    matches = []
-    for version in versions:
-        if version.get("description") != description:
-            continue
-        previous.append(version["id"])
-        settings = version.get("environment") or {}
-        ref = settings.get("ZVENFIT_RELEASE_REF", "")
-        if expected_reference is not None and ref != expected_reference:
-            continue
-        if settings == {**environment, "ZVENFIT_RELEASE_REF": ref}:
-            matches.append((version["id"], ref))
-    if len(matches) > 1:
-        raise DeploymentError("Найдено несколько версий. Укажите исходный version-proof")
-    if matches:
-        version_id, reference = matches[0]
-        if not isinstance(reference, str) or not re.fullmatch(r"[0-9a-f]{32}", reference):
-            raise DeploymentError("Не удалось подтвердить метку версии")
-    else:
-        version_id = None
-        identity = f"{FUNCTIONS}/functions/{function_id}/{description}/{','.join(sorted(previous))}"
-        reference = expected_reference or uuid5(NAMESPACE_URL, identity).hex
-    tag = f"release-{reference}"
-    existing = version_by_tag(function_id, tag, token)
-    if version_id is not None and (not existing or existing.get("id") != version_id):
+    # The alias moves. The release identity in YDB and the proof must not.
+    if any(v.get("status") == "CREATING" for v in versions):
+        raise DeploymentError("Версия ещё создаётся. Повторите запуск после завершения операции")
+    existing = candidate_version(function_id, token)
+    listed = [v["id"] for v in versions if CANDIDATE in (v.get("tags") or [])]
+    if listed != ([existing["id"]] if existing else []):
         raise DeploymentError("Список версий и поиск по тегу расходятся. Повторите проверку позже")
-    if existing is None:
-        if expected_reference:
-            raise DeploymentError("Версия из согласованного version-proof недоступна для проверки")
-        if any(tag in item.get("tags", []) for item in versions):
-            raise DeploymentError("Тег выпуска уже занят. Повторите проверку позже")
-        if any(item.get("status") == "CREATING" for item in versions):
-            raise DeploymentError("Версия ещё создаётся. Повторите запуск после завершения операции")
-    return reference, existing
+    if existing:
+        settings = existing.get("environment") or {}
+        ref = settings.get("ZVENFIT_RELEASE_REF", "")
+        if existing.get("description") == description and settings == {**environment, "ZVENFIT_RELEASE_REF": ref}:
+            if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
+                raise DeploymentError("Не удалось подтвердить метку версии")
+            if expected_reference is None or expected_reference == ref:
+                return ref, existing
+    if expected_reference:
+        raise DeploymentError("Версия из согласованного version-proof недоступна для проверки")
+    # Retries see the same predecessor until the new candidate is visible.
+    previous = existing["id"] if existing else ""
+    identity = f"{FUNCTIONS}/functions/{function_id}/{CANDIDATE}/{description}/{previous}"
+    return uuid5(NAMESPACE_URL, identity).hex, None
 
 
 def publish(sha, package, token, *, initialize, issuance_mode="paused", version_proof="", prepare_rows=False):
@@ -326,21 +327,20 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
     versions = list(list_versions(function_id, token))
     reference, existing = select_candidate(function_id, description, environment, versions, token,
                                           version_proof.partition(".")[0] or None)
-    tag = f"release-{reference}"
     environment["ZVENFIT_RELEASE_REF"] = reference
     if sum(len(key.encode()) + len(value.encode()) for key, value in environment.items()) > 4096:
         raise DeploymentError("Размер переменных окружения функции превышает 4 КиБ")
 
     if existing is None:
         verify_pinned_triggers(folder, function_id, versions, token)
-        version_key = version_creation_key(function_id, tag, token, deploy_account, {v["id"] for v in versions})
+        version_key = version_creation_key(function_id, reference, token, deploy_account, {v["id"] for v in versions})
         stage = "Создание версии"
         created = operation_result(request(f"{FUNCTIONS}/versions", token=token, stage=stage,
                                            idempotency_key=version_key, payload={
-            **version, "tag": [tag], "environment": environment, "functionId": function_id, "description": description,
+            **version, "tag": [CANDIDATE], "environment": environment, "functionId": function_id, "description": description,
             "content": b64encode(package).decode("ascii"),
         }), token, stage)
-        existing = version_by_tag(function_id, tag, token)
+        existing = candidate_version(function_id, token)
         if existing is None or existing.get("id") != created.get("id"):
             raise DeploymentError("Созданная версия ещё не подтверждена по тегу")
     version_id = existing.get("id")
@@ -355,7 +355,7 @@ def publish(sha, package, token, *, initialize, issuance_mode="paused", version_
         raise DeploymentError("Выбранная версия не совпадает с согласованным version-proof")
     print(f"Кандидат выбран. SHA {sha}, режим {issuance_mode}, version-proof {selected_proof}", flush=True)
     operation = "prepare" if prepare_rows else "initialize" if initialize else "health"
-    probe = request(f"https://functions.yandexcloud.net/{function_id}?tag={tag}&integration=raw", token=token,
+    probe = request(f"https://functions.yandexcloud.net/{function_id}?tag={CANDIDATE}&integration=raw", token=token,
                     stage="Подготовка таблиц" if prepare_rows else "Инициализация YDB" if initialize else "Проверка health",
                     payload={"operation": operation, "expected_version": version_id}, timeout=65)
     if (probe.get("ok") is not True or probe.get("release") != sha or probe.get("operation") != operation
