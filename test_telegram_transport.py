@@ -41,6 +41,112 @@ class TelegramTransportTests(unittest.TestCase):
         self.assertTrue(self.api.call("sendMessage", {"chat_id": 10, "text": "fixture"}))
         self.connect.assert_called_once_with(("api.telegram.org", 443), 10, None)
 
+    def test_stalled_selected_tls_and_primary_tcp_do_not_hold_up_one_post(self):
+        release = Event()
+        selected_raw, primary_raw = Mock(), Mock()
+        selected_tls, primary_tls = Mock(), Mock()
+        selected_closed, primary_closed = Event(), Event()
+        selected_tls.close.side_effect = selected_closed.set
+        primary_tls.close.side_effect = primary_closed.set
+        telegram_route("192.0.2.1").choice = (300, "192.0.2.9")
+
+        def connect(address, timeout, source_address, deadline, *, probe):
+            if address[0] == "192.0.2.9":
+                return selected_raw
+            if address[0] == "api.telegram.org":
+                self.assertTrue(release.wait(2), "waited for primary TCP before trying fallback")
+                return primary_raw
+            return self.raw_socket
+
+        def handshake(sock, *, server_hostname):
+            self.assertEqual(server_hostname, "api.telegram.org")
+            if sock is selected_raw:
+                self.assertTrue(release.wait(2), "waited for selected TLS before trying other routes")
+                return selected_tls
+            return primary_tls if sock is primary_raw else self.tls_socket
+
+        self.wrap.side_effect = handshake
+        with patch("telegram_transport.time.monotonic", return_value=0), \
+                patch("telegram_transport.connect_before", side_effect=connect):
+            api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+            timing = TelegramTiming(0, "callback", False, 0, None)
+            try:
+                with telegram_request("editMessageText"):
+                    self.assertTrue(api.call("editMessageText", {"text": "fixture"}))
+            finally:
+                with redirect_stdout(StringIO()) as out:
+                    timing.finish()
+                release.set()
+            self.assertTrue(selected_closed.wait(1))
+            self.assertTrue(primary_closed.wait(1))
+        record = json.loads(out.getvalue())
+        self.assertEqual(record["edit_connect_attempts"], 3)
+        self.assertIn("edit_connect_fallback_ms", record)
+        self.assertNotIn("edit_connect_selected_ms", timing.fields)
+        self.assertNotIn("edit_connect_primary_ms", timing.fields)
+        selected_tls.sendall.assert_not_called()
+        primary_tls.sendall.assert_not_called()
+        writes = b"".join(args[0] for args, _ in self.tls_socket.sendall.call_args_list)
+        self.assertEqual(writes.count(b"POST /bot1234:fixture/editMessageText"), 1)
+
+    def test_busy_workers_do_not_drop_fallback_after_primary_failure(self):
+        busy = Event()
+        slots = BoundedSemaphore(1)
+        acquire = slots.acquire
+
+        def reserve(blocking):
+            available = acquire(blocking)
+            if not available:
+                busy.set()
+            return available
+
+        def connect(address, timeout, source_address):
+            if address[0] == "api.telegram.org":
+                self.assertTrue(busy.wait(2))
+                raise TimeoutError
+            return self.raw_socket
+
+        self.connect.side_effect = connect
+        with patch("telegram_transport.CONNECT_SLOTS", slots), patch.object(slots, "acquire", reserve):
+            self.assertTrue(self.api.call("sendMessage", {"text": "fixture"}))
+        writes = b"".join(args[0] for args, _ in self.tls_socket.sendall.call_args_list)
+        self.assertEqual(writes.count(b"POST "), 1)
+
+    def test_late_cached_route_cannot_replay_an_ambiguous_send(self):
+        route = telegram_route("192.0.2.1")
+        for phase in ("write", "read"):
+            release, closed = Event(), Event()
+            late_raw, late_tls = Mock(), Mock()
+            late_tls.close.side_effect = closed.set
+            route.choice = (300, "192.0.2.1")
+            self.tls_socket.reset_mock()
+            self.tls_socket.getpeername.return_value = ("192.0.2.9", 443)
+            self.tls_socket.sendall.side_effect = TimeoutError if phase == "write" else None
+            self.tls_socket.makefile.side_effect = TimeoutError if phase == "read" else None
+
+            def handshake(sock, **kwargs):
+                if sock is late_raw:
+                    self.assertTrue(release.wait(2))
+                    return late_tls
+                return self.tls_socket
+
+            self.wrap.side_effect = handshake
+            with self.subTest(phase=phase), patch("telegram_transport.time.monotonic", return_value=0), \
+                    patch("telegram_transport.connect_before", side_effect=[late_raw, self.raw_socket]) as connect:
+                api = TelegramAPI("1234:fixture", fallback_ipv4="192.0.2.1", deadline=50)
+                try:
+                    with self.assertRaises(TelegramAPIError) as failed:
+                        api.call("sendMessage", {"text": "fixture"})
+                    self.assertNotIsInstance(failed.exception, TelegramNotSent)
+                finally:
+                    release.set()
+                self.assertTrue(closed.wait(1))
+                self.assertEqual(connect.call_count, 2)
+            self.assertIsNone(route.choice)
+            late_tls.sendall.assert_not_called()
+            writes = b"".join(args[0] for args, _ in self.tls_socket.sendall.call_args_list)
+            self.assertEqual(writes.count(b"POST /bot1234:fixture/sendMessage"), 1)
+
     def test_slow_primary_does_not_delay_fallback_or_replay_a_lost_post(self):
         primary_started, release_primary, primary_finished = Event(), Event(), Event()
         route = telegram_route("192.0.2.1")
