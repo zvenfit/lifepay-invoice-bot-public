@@ -33,7 +33,7 @@ def verify_version(expected_version, version_proof):
     if (not re.fullmatch(r"[0-9a-f]{32}", reference)
             or fingerprint != sha256(f"{reference}:{expected_version}".encode()).hexdigest()):
         raise ValueError("ID версии не совпадает с version-proof из запуска выкладки")
-    return expected_version, f"release-{reference}"
+    return expected_version, reference
 
 
 def prepare_import(source, destination, *, expected_version, version_proof):
@@ -54,16 +54,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", nargs="?", type=Path)
     parser.add_argument("--sqlite-backup", type=Path, help="Create a private import payload instead of a code package")
-    parser.add_argument("--verify-version", action="store_true", help="Print the checked release tag without reading a snapshot")
-    parser.add_argument("--expected-version", help="Cloud Functions version ID for the private import")
+    parser.add_argument("--verify-version", action="store_true", help="Print the verified release reference, independent of tags")
+    parser.add_argument("--expected-version", help="Cloud Functions version ID to verify")
     parser.add_argument("--version-proof", help="Version proof from the approved workflow run")
     args = parser.parse_args()
     try:
         if args.verify_version:
             if args.output is not None or args.sqlite_backup is not None:
                 parser.error("--verify-version takes no output or --sqlite-backup")
-            _, tag = verify_version(args.expected_version, args.version_proof)
-            print(tag)
+            _, reference = verify_version(args.expected_version, args.version_proof)
+            print(reference)
         elif args.output is None:
             parser.error("Specify the output path")
         elif args.sqlite_backup is None:
