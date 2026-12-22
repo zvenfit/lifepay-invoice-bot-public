@@ -1,5 +1,5 @@
 """HTTPS transport for the Telegram Bot API. Constructing a client is offline."""
-from concurrent.futures import Future, TimeoutError as ResolverTimeout
+from concurrent.futures import FIRST_COMPLETED, Future, TimeoutError as ResolverTimeout, wait
 from contextlib import closing, contextmanager
 from functools import lru_cache
 from io import BufferedReader, RawIOBase
@@ -14,19 +14,22 @@ from threading import BoundedSemaphore, Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies, proxy_bypass
 
-from telegram_timing import connection_time, note_probe
+from telegram_timing import connection_time, measure, note_connection_attempt, note_probe
 
 
 API_HOST = "api.telegram.org"
 FALLBACK_CONNECT_TIMEOUT = 3
 ROUTE_PROBE_TIMEOUT = 2
 PRIMARY_HEAD_START = 0.05
+CONNECT_HEAD_START = 0.15
 ROUTE_CACHE_TTL = 300
 MAX_ERROR_BODY = 16384
 # A timed-out libc lookup can keep running. Limit those workers and leave numeric routes available.
 DNS_SLOTS = BoundedSemaphore(2)
 # Allow a fresh pair of probes while previous slow HEAD requests finish.
 PROBE_SLOTS = BoundedSemaphore(4)
+# Slow handshakes may outlive their request. Leave room for another full set of routes.
+CONNECT_SLOTS = BoundedSemaphore(6)
 
 
 class TelegramAPIError(Exception):
@@ -250,6 +253,7 @@ class TelegramHTTPSConnection(HTTPSConnection):
         self.deadline = deadline
         self._tls_ready = False
         self._request_started = False
+        self.metrics = {}
         if deadline is not None:
             self.response_class = self.response_with_deadline
 
@@ -258,25 +262,100 @@ class TelegramHTTPSConnection(HTTPSConnection):
             return self._connect()
 
     def _connect(self):
-        preferred = self.routes.peer if self.routes else None
-        if preferred is not None:
+        if not self.routes or self._tunnel_host:
             try:
-                with connection_time("selected"):
-                    return self.connect_to(preferred)
-            except TelegramDeadlineExceeded:
-                raise
-            except OSError:
-                self.routes.invalidate()
+                with measure("primary", self.metrics):
+                    self.connect_to()
+            finally:
+                note_connection_attempt(self.metrics)
+            return
+
+        preferred = self.routes.peer
+        fallback = self.routes.cache.fallback_ipv4
+        routes = [("primary", None)]
+        if preferred is not None:
+            routes.insert(0, ("selected", preferred))
+        if preferred != fallback:
+            routes.append(("fallback", fallback))
+
+        # Workers only establish TLS on separate connections. Only this object has
+        # the HTTP request, and only the calling thread adopts a single socket.
+        pending = {}
+        error = OSError("Не удалось подключиться к Telegram")
         try:
-            with connection_time("primary"):
-                self.connect_to()
-        except OSError:
-            if self.routes is None or preferred == self.routes.cache.fallback_ipv4:
-                raise
-            with connection_time("fallback"):
-                self.connect_to(self.routes.cache.fallback_ipv4)
-        if self.routes:
-            self.routes.peer = self.sock.getpeername()[0]
+            while routes or pending:
+                if routes:
+                    remaining_timeout(self.timeout, self.deadline)
+                    stage, peer = routes[0]
+                    candidate = TelegramHTTPSConnection(self.host, port=self.port, routes=None,
+                                                        timeout=self.timeout, deadline=self.deadline,
+                                                        source_address=self.source_address, context=self._context)
+                    future = candidate.start_connect(stage, peer, required=not pending)
+                    if future is not None:
+                        routes.pop(0)
+                        pending[future] = (stage, candidate)
+                timeout = CONNECT_HEAD_START if routes else None
+                if self.deadline is not None:
+                    left = max(0, self.deadline - time.monotonic())
+                    timeout = min(timeout, left) if routes else left
+                done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+                if not done:
+                    if routes:
+                        continue
+                    raise TelegramDeadlineExceeded("Истекло время обращения к Telegram")
+                future = next(iter(done))
+                stage, candidate = pending.pop(future)
+                note_connection_attempt(candidate.metrics)
+                try:
+                    future.result()
+                except TelegramDeadlineExceeded:
+                    raise
+                except OSError as exc:
+                    if stage == "selected":
+                        self.routes.invalidate()
+                    error = exc
+                    continue
+                self.sock, candidate.sock = candidate.sock, None
+                self._tls_ready = True
+                if stage != "selected":
+                    self.routes.invalidate()
+                    self.routes.peer = self.sock.getpeername()[0]
+                return
+            raise error
+        finally:
+            for future, (_, candidate) in pending.items():
+                note_connection_attempt()
+                future.add_done_callback(lambda _, conn=candidate: conn.close())
+
+    def start_connect(self, stage, peer, *, required):
+        slots = CONNECT_SLOTS
+        future = Future()
+
+        def run():
+            try:
+                with measure(stage, self.metrics):
+                    self.connect_to(peer)
+            except Exception as error:
+                future.set_exception(error)
+            else:
+                future.set_result(None)
+
+        def worker():
+            try:
+                run()
+            finally:
+                slots.release()
+
+        if slots.acquire(blocking=False):
+            try:
+                Thread(target=worker, daemon=True).start()
+                return future
+            except RuntimeError:
+                slots.release()
+        if required:
+            run()
+            return future
+        return None
 
     def connect_to(self, peer=None, *, probe=False):
         # This calls only TCP and TLS, before http.client writes any HTTP bytes.
@@ -293,7 +372,7 @@ class TelegramHTTPSConnection(HTTPSConnection):
             with operation_timeout(self.timeout, self.deadline) as allowed:
                 if self.deadline is not None or (peer is not None and self.timeout > FALLBACK_CONNECT_TIMEOUT):
                     self.sock.settimeout(allowed)
-                with connection_time("tls"):
+                with measure("tls", self.metrics):
                     self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host)
             self._tls_ready = True
         except (OSError, HTTPException, TelegramNotSent):

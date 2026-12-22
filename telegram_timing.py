@@ -37,12 +37,13 @@ class TelegramTiming:
 
 
 @contextmanager
-def measure(stage):
-    timing = _active.get()
-    if timing is None:
-        yield
-        return
-    fields = timing.fields
+def measure(stage, fields=None):
+    if fields is None:
+        timing = _active.get()
+        if timing is None:
+            yield
+            return
+        fields = timing.fields
     started = time.monotonic()
     try:
         yield
@@ -76,15 +77,23 @@ def note_probe(fallback, seconds):
         timing.fields["probe_fallback_ms" if fallback else "probe_primary_ms"] = seconds * 1000
 
 
-def connection_time(stage=None):
+def connection_time():
     timing = _active.get()
     if timing is None or timing.method is None:
         return nullcontext()  # Route probes run outside a Bot API request.
-    prefix = timing.method + "_connect"
-    if stage in ("selected", "primary", "fallback"):
-        key = prefix + "_attempts"
-        timing.fields[key] = timing.fields.get(key, 0) + 1
-    return measure(prefix if stage is None else prefix + "_" + stage)
+    return measure(timing.method + "_connect")
+
+
+def note_connection_attempt(metrics=None):
+    # Only the caller merges completed attempts. Late workers keep their own fields.
+    timing = _active.get()
+    if timing is None or timing.method is None:
+        return
+    prefix = timing.method + "_connect_"
+    fields = timing.fields
+    fields[prefix + "attempts"] = fields.get(prefix + "attempts", 0) + 1
+    for key, value in (metrics or {}).items():
+        fields[prefix + key] = True if key.endswith("_failed") else fields.get(prefix + key, 0) + value
 
 
 def note_acquire_retry(*, busy):
