@@ -361,7 +361,7 @@ class TelegramTest(unittest.TestCase):
         self.bot.process_update(self.update(TRAINER, button_key=old_confirmation))
         self.bot.process_update(self.update(OTHER, button_key=old_new))
         self.menu(OTHER)
-        self.assertEqual([item["text"] for item in self.buttons(OTHER)], ["Мои счета"])
+        self.assertEqual([item["text"] for item in self.buttons(OTHER)], ["Мои счета", "❓ Помощь"])
         self.assertEqual(self.provider.creations, [])
         with self.assertRaises(Denied):
             self.bot.call_chat(OTHER, "approved_issue", {"reference": approval.reference})
@@ -493,7 +493,11 @@ class TelegramTest(unittest.TestCase):
             self.click(viewer, "Стр. 2 ›")
             self.assertIn("Страница 2 из 2", self.api.last(viewer)["text"])
             self.assertIn("Счёт №1", self.api.last(viewer)["text"])
-            self.click(viewer, "ⓘ Значки")
+            self.assertNotIn("ⓘ Значки", str(self.buttons(viewer)))
+            self.click(viewer, "❓ Помощь")
+            self.assertIn("основного Менеджера", self.api.last(viewer)["text"])
+            self.assertIn("по Москве", self.api.last(viewer)["text"])
+            self.assertNotIn("📝", self.api.last(viewer)["text"])
             self.assertIn("🕒  Ожидает оплаты", self.api.last(viewer)["text"])
             self.click(viewer, "К отчёту")
             self.click(viewer, "Обновить")
@@ -530,12 +534,15 @@ class TelegramTest(unittest.TestCase):
         wanted = self.first_bill(TRAINER)
         self.assertIn("Счёт №", wanted)
         self.assertTrue(wanted.startswith("🕒 "))
-        self.click(TRAINER, "ⓘ Значки")
+        self.assertNotIn("ⓘ Значки", str(self.buttons(TRAINER)))
+        self.click(TRAINER, "❓ Помощь")
+        self.assertIn("месяц выставления", self.api.last(TRAINER)["text"])
+        self.assertIn("📝  Черновик", self.api.last(TRAINER)["text"])
         self.click(TRAINER, "К списку счетов")
         self.assertEqual(self.first_bill(TRAINER), wanted)
         self.assertIn("Счёт №", wanted)
         self.assertTrue(wanted.startswith("🕒 "))
-        self.click(TRAINER, "ⓘ Значки")
+        self.click(TRAINER, "❓ Помощь")
         self.click(TRAINER, "К списку счетов")
         self.assertEqual(self.first_bill(TRAINER), wanted)
         self.click(TRAINER, wanted)
@@ -546,6 +553,9 @@ class TelegramTest(unittest.TestCase):
         self.click(TRAINER, "2025")
         self.click(TRAINER, "Декабрь")
         self.assertIn("За этот месяц счетов нет.", self.api.last(TRAINER)["text"])
+        self.click(TRAINER, "❓ Помощь")
+        self.click(TRAINER, "К списку счетов")
+        self.assertIn("Декабрь 2025 ▾", str(self.buttons(TRAINER)))
         self.click(TRAINER, "Декабрь 2025 ▾")
         self.click(TRAINER, "Все месяцы")
         self.assertIn("1–8 из 10", self.api.last(TRAINER)["text"])
@@ -608,7 +618,7 @@ class TelegramTest(unittest.TestCase):
         self.assertEqual([b["text"] for b in self.buttons(OWNER)], [
             "Отключить · Менеджер", "Разрешить · Администратор / Владелец",
             "Разрешить · Управляющий", f"Отключить · ID {OTHER + 50}",
-            "Разрешить по Telegram ID", "Отключить по Telegram ID", "В меню",
+            "Разрешить по Telegram ID", "Отключить по Telegram ID", "❓ Помощь", "В меню",
         ])
         self.click(OWNER, "Отключить · Менеджер")
         self.assertIn("Разрешить · Менеджер", [b["text"] for b in self.buttons(OWNER)])
@@ -803,6 +813,25 @@ class TelegramTest(unittest.TestCase):
         self.click(TRAINER, self.first_bill(TRAINER))
         self.assertIn(url, self.api.last(TRAINER)["text"])
         self.assertFalse(any("copy_text" in option for option in self.buttons(TRAINER)))
+        self.click(TRAINER, "❓ Помощь")
+        self.assertIn("из текста", self.api.last(TRAINER)["text"])
+        self.assertNotIn(url, self.api.last(TRAINER)["text"])
+        self.click(TRAINER, "К счёту")
+        self.assertIn(url, self.api.last(TRAINER)["text"])
+
+    def test_pending_field_back_never_prompts_for_a_replaced_form(self):
+        self.menu(OWNER)
+        for label in ("Кто может выставлять ссылки", "Отключить по Telegram ID", "❓ Помощь"):
+            self.click(OWNER, label)
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.click(OWNER, "‹ Назад")
+        self.menu(OWNER)
+        self.click(OWNER, "Кто может выставлять ссылки")
+        self.click(OWNER, "Разрешить по Telegram ID")
+        self.restart()
+        self.bot.deliver_pending()
+        self.assertIn("Разрешить выставлять ссылки", self.api.last(OWNER)["text"])
 
     def test_retry_of_admin_list_after_role_change_does_not_disclose_orders(self):
         self.bill(TRAINER)

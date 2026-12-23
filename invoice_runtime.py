@@ -299,6 +299,11 @@ class Runtime:
                 payload = record.get("payload")
                 if record.get("order"):
                     payload = self.order_reply(bot, db, actor, mid, record)
+                elif payload and "_prompt" in payload and not bot.current_prompt(db, actor, payload["_prompt"]):
+                    # Forms are shared by all messages in the chat. A newer
+                    # prompt can supersede this one even on a different message.
+                    payload = None
+                    record.pop("payload", None)
                 elif payload:
                     payload = self.recheck(bot, db, payload)
             else:
@@ -375,7 +380,7 @@ class Runtime:
                     if action == "issuer_access":
                         result = bot.screen_for(actor, "orders", payload["_order_list"], None)
                     return bot.render(db, actor, payload["message_id"], result, self.clock())
-                if action == "report" and bot.message_text(result) != payload["text"]:
+                if action in ("report", "help") and bot.screen_changed(result, payload):
                     return bot.render(db, actor, payload["message_id"], result, self.clock())
         except AccessRequired:
             return bot.render(db, actor, payload["message_id"], access_request(actor), self.clock())
@@ -386,14 +391,12 @@ class Runtime:
 
     def order_reply(self, bot, db, actor, mid, record):
         try:
-            params = {"order_id": record["order"], **record.get("list_origin", {})}
+            params = {"order_id": record["order"], "own_link": record.get("issuing", False),
+                      **record.get("list_origin", {})}
             result = bot.screen_for(actor, "open", params, None)
         except Denied:
             # Access may change while LIFE PAY is responding or before a retry.
             result = bot.home(actor, show_id=True)
-        else:
-            if record.get("issuing"):
-                result["_offer_link"] = True
         return bot.render(db, actor, mid, result, self.clock())
 
     @staticmethod
@@ -467,7 +470,7 @@ class Runtime:
             billing = RowBilling(db, self.config, self.clock)
             # Admission already built the home screen. Only a fallback after
             # a failed edit needs another render in the same invocation.
-            if (not send or (mid is None and saved.get("_trainer_home"))) and billing.issuer_status(actor):
+            if action != "help" and (not send or (mid is None and saved.get("_trainer_home"))) and billing.issuer_status(actor):
                 return self.outgoing(saved), []
             checked = self.recheck(Dialogue(billing, self.api), db, saved)
             return self.outgoing(checked), []
@@ -476,7 +479,7 @@ class Runtime:
         delivered, sending, retry = False, False, True
         try:
             state_time_remaining(self.deadline)
-            if mid and (action == "open" or issuer_screen):
+            if mid and (action in ("open", "help") or issuer_screen):
                 payload, presented = self.transaction(prepare)
             else:
                 payload = self.outgoing(saved)
