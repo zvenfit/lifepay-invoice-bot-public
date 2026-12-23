@@ -101,6 +101,263 @@ class RowTests(unittest.TestCase):
             self.invoke(self.telegram(TRAINER, label=label))
         return self.telegram(TRAINER, label="Получить ссылку")
 
+    def press(self, actor, label):
+        self.invoke(self.telegram(actor, label=label))
+        return self.api.last(actor)
+
+    def test_home_help_follows_roles_and_ignores_old_topics_after_revocation(self):
+        self.settings["admin_id"] = OTHER
+        self.settings["issuance_paused"] = False
+        self.switch("b"*32, self.version)
+
+        def topics(actor):
+            self.invoke(self.telegram(actor))
+            return str(self.press(actor, "❓ Помощь")["reply_markup"])
+
+        issuer = topics(TRAINER)
+        self.assertIn("Как выставить счёт", issuer)
+        self.assertIn("Как отправить ссылку", issuer)
+        self.assertNotIn("Как работает отчёт", issuer)
+        old = self.telegram(TRAINER, label="Как выставить счёт")
+        self.assertIn("Получить ссылку", self.press(TRAINER, "Как выставить счёт")["text"])
+        self.press(TRAINER, "К разделам помощи")
+        self.press(TRAINER, "В меню")
+        manager = topics(MANAGER)
+        self.assertIn("Как работает отчёт", manager)
+        self.assertNotIn("Как выставить счёт", manager)
+        self.assertNotIn("Как сверить чек", manager)
+        self.assertIn("основного Менеджера", self.press(MANAGER, "Как считается сумма")["text"])
+        reviewer = topics(OTHER)
+        self.assertIn("Как сверить чек", reviewer)
+        self.assertNotIn("Как изменить доступ", reviewer)
+        self.assertNotIn("Как отменить счёт", reviewer)
+        owner = topics(OWNER)
+        self.assertIn("Как изменить доступ", owner)
+        self.assertIn("Как отменить счёт", owner)
+        self.assertIn("Как работает отчёт", owner)
+        self.assertNotIn("Как сверить чек", owner)
+        self.press(OWNER, "В меню")
+        self.press(OWNER, "Кто может выставлять ссылки")
+        self.press(OWNER, "Отключить · Менеджер")
+        self.invoke(old)
+        self.assertIn("Доступ выдаёт", self.api.last(TRAINER)["text"])
+        self.assertNotIn("Получить ссылку", str(self.api.last(TRAINER)))
+        self.assertFalse(self.provider.creations)
+
+    def test_help_preserves_price_note_and_one_confirmation(self):
+        self.settings["issuance_paused"] = False
+        self.switch("b"*32, self.version)
+        self.invoke(self.telegram(TRAINER))
+        self.press(TRAINER, "Новый счёт")
+        self.assertIn("сумму", self.press(TRAINER, "❓ Помощь")["text"])
+        self.press(TRAINER, "К выбору суммы")
+        self.press(TRAINER, "875 ₽")
+        self.assertIn("сверяющий", self.press(TRAINER, "❓ Помощь")["text"])
+        self.assertIn("875 ₽", self.press(TRAINER, "‹ Назад")["text"])
+        self.invoke(self.telegram(TRAINER, text="Занятие утром"))
+        first = self.telegram(TRAINER, label="Получить ссылку")
+        help_card = self.press(TRAINER, "❓ Помощь")
+        self.assertIn("Получить ссылку", help_card["text"])
+        self.assertNotIn("Получить ссылку", str(help_card["reply_markup"]))
+        card = self.press(TRAINER, "К счёту")
+        self.assertIn("Счёт №1 · 875 ₽", card["text"])
+        self.assertIn("Пометка: Занятие утром", card["text"])
+        self.assertFalse(self.provider.creations)
+        self.press(TRAINER, "Получить ссылку")
+        self.invoke(first)
+        self.assertEqual(len(self.provider.creations), 1)
+
+    def test_help_rechecks_topics_when_issuer_still_has_report_access(self):
+        from telegram_transport import TelegramAPIError
+        self.settings["issuance_paused"] = False
+        self.switch("b"*32, self.version)
+        self.invoke(self.telegram(OWNER))
+        self.press(OWNER, "Кто может выставлять ссылки")
+        self.press(OWNER, "Разрешить · Управляющий")
+        self.invoke(self.telegram(MANAGER))
+        event = self.telegram(MANAGER, label="❓ Помощь")
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(event)
+        self.assertIn("Как выставить счёт", str(self.api.last(MANAGER)))
+        self.press(OWNER, "Отключить · Управляющий")
+        self.invoke(event)
+        self.assertIn("Как работает отчёт", str(self.api.last(MANAGER)))
+        self.assertNotIn("Как выставить счёт", str(self.api.last(MANAGER)))
+
+    def test_calendar_help_returns_to_the_selected_year_and_scope(self):
+        for actor, menu, picker, expected in ((MANAGER, "Отчёт за месяц", "Выбрать другой месяц", "оплаты"),
+                                               (TRAINER, "Мои счета", "Все месяцы ▾", "выставления")):
+            self.invoke(self.telegram(actor))
+            self.press(actor, menu)
+            self.press(actor, picker)
+            self.press(actor, "Изменить год")
+            years = self.press(actor, "‹ Раньше")
+            year = years["reply_markup"]["inline_keyboard"][0][0]["text"]
+            self.assertIn(expected, self.press(actor, "❓ Помощь")["text"])
+            self.assertIn(year, str(self.press(actor, "К выбору года")["reply_markup"]))
+            self.press(actor, year)
+            self.assertIn(expected, self.press(actor, "❓ Помощь")["text"])
+            self.assertIn(year, self.press(actor, "К выбору месяца")["text"])
+            self.assertIn(f"Март {year}", str(self.press(actor, "Март")))
+
+    def test_uncertain_bill_help_cannot_repeat_an_issue(self):
+        event = self.confirmation()
+        with patch.object(self.provider, "create", side_effect=TimeoutError) as create:
+            self.invoke(event)
+            self.assertIn("Нужна сверка", self.api.last(TRAINER)["text"])
+            guide = self.press(TRAINER, "Что делать?")
+            self.assertIn("Не выставляйте счёт повторно", guide["text"])
+            self.assertNotIn("Получить ссылку", str(self.press(TRAINER, "К счёту")))
+            self.invoke(event)
+            self.assertEqual(create.call_count, 1)
+
+    def test_help_on_errors_keeps_the_step_and_rechecks_late_payment(self):
+        self.settings["issuance_paused"] = False
+        self.switch("b"*32, self.version)
+        self.invoke(self.telegram(TRAINER))
+        self.press(TRAINER, "Новый счёт")
+        self.press(TRAINER, "875 ₽")
+        self.invoke(self.telegram(TRAINER, text="З" * 81))
+        self.assertIn("80 символов", self.press(TRAINER, "Что делать?")["text"])
+        self.press(TRAINER, "‹ Назад")
+        self.press(TRAINER, "Без пометки")
+        self.press(TRAINER, "Получить ссылку")
+        self.press(TRAINER, "Отменить счёт")
+        with patch.object(self.provider, "cancel", create=True, side_effect=TimeoutError) as cancel:
+            self.press(TRAINER, "Подтвердить отмену")
+            self.assertIn("Отмена не подтверждена", self.press(TRAINER, "Что делать?")["text"])
+            self.provider.paid.add("1")
+            self.now += 70
+            self.invoke({"messages": [{}]})
+            card = self.press(TRAINER, "К счёту")
+            self.assertIn("Оплачено", card["text"])
+            self.assertNotIn("Подтвердить отмену", str(card))
+            cancel.assert_called_once_with("1")
+
+    def test_reviewer_does_not_get_copy_instructions_for_own_bill_from_all_orders(self):
+        self.settings["issuance_paused"] = False
+        self.switch("b"*32, self.version)
+        self.invoke(self.telegram(OWNER))
+        for label in ("Кто может выставлять ссылки", "Разрешить · Администратор / Владелец", "В меню",
+                      "Новый счёт", "875 ₽", "Без пометки", "Получить ссылку", "В меню", "Все счета"):
+            self.press(OWNER, label)
+        self.press(OWNER, self.button(OWNER, "Счёт №1"))
+        self.assertNotIn("Скопировать ссылку", str(self.press(OWNER, "❓ Помощь")))
+        self.assertNotIn(self.provider.link(1), str(self.press(OWNER, "К счёту")))
+
+    def test_access_help_keeps_form_and_ignores_id_until_back(self):
+        self.invoke(self.telegram(OWNER))
+        self.press(OWNER, "Кто может выставлять ссылки")
+        self.assertIn("Отзыв доступа", self.press(OWNER, "❓ Помощь")["text"])
+        self.assertIn("Отключить · Менеджер", str(self.press(OWNER, "К доступам")))
+        self.press(OWNER, "Разрешить по Telegram ID")
+        self.assertIn("Telegram ID", self.press(OWNER, "❓ Помощь")["text"])
+        self.invoke(self.telegram(OWNER, text=str(OTHER)))
+        self.invoke(self.telegram(OTHER))
+        self.assertIn("Доступ выдаёт", self.api.last(OTHER)["text"])
+        self.assertIn("Введите числовой", self.press(OWNER, "‹ Назад")["text"])
+        self.invoke(self.telegram(OWNER, text=str(OTHER)))
+        self.assertIn(f"Отключить · ID {OTHER}", str(self.api.last(OWNER)))
+
+    def test_delayed_help_back_cannot_replace_the_opposite_access_prompt(self):
+        from telegram_transport import TelegramAPIError
+        self.invoke(self.telegram(OWNER))
+        for label in ("Кто может выставлять ссылки", "Отключить по Telegram ID", "❓ Помощь"):
+            self.press(OWNER, label)
+        old = self.telegram(OWNER, label="‹ Назад")
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(old)
+        self.invoke(self.telegram(OWNER))
+        for label in ("Кто может выставлять ссылки", "Разрешить по Telegram ID"):
+            event = self.telegram(OWNER, label=label)
+            event["callback_query"]["message"]["message_id"] = 18
+            self.invoke(event)
+        self.assertIn("Разрешить выставлять ссылки", self.api.last(OWNER)["text"])
+        start = len(self.api.history)
+        self.invoke(old)
+        self.assertFalse(any(m in ("sendMessage", "editMessageText") for m, _ in self.api.history[start:]))
+        self.invoke(self.telegram(OWNER, text=str(OTHER)))
+        self.assertIn(f"Отключить · ID {OTHER}", str(self.api.last(OWNER)))
+
+    def test_delayed_field_help_does_not_cover_resumed_input_in_another_message(self):
+        from telegram_transport import TelegramAPIError
+        self.invoke(self.telegram(OWNER))
+        self.press(OWNER, "Кто может выставлять ссылки")
+        self.press(OWNER, "Разрешить по Telegram ID")
+        old = self.telegram(OWNER, label="❓ Помощь")
+        self.api.failure = TelegramAPIError(503)
+        with self.assertRaises(TelegramAPIError):
+            self.invoke(old)
+        self.invoke(self.telegram(OWNER, text="123456"))
+        resume = self.telegram(OWNER, label="‹ Назад")
+        resume["callback_query"]["message"]["message_id"] = 18
+        self.invoke(resume)
+        self.invoke(old)
+        self.assertIn("Разрешить выставлять ссылки", self.api.last(OWNER)["text"])
+
+    def test_reconciliation_help_keeps_amount_and_rejects_stale_back(self):
+        from datetime import datetime, timezone
+        self.now = int(datetime(2030, 11, 30, 20, 58, tzinfo=timezone.utc).timestamp())
+        self.invoke(self.confirmation())
+        self.now += 240
+        self.provider.paid.add("1")
+        self.invoke({"messages": [{}]})
+        self.invoke(self.telegram(OWNER))
+        old_menu = self.telegram(OWNER, label="❓ Помощь")
+        self.press(OWNER, "Отчёт за месяц")
+        old_legend = self.telegram(OWNER, label="❓ Помощь")
+        self.invoke(self.telegram(OWNER))
+        self.press(OWNER, "Все счета")
+        self.press(OWNER, self.button(OWNER, "Счёт №1"))
+        self.assertIn("Чек сверен", self.press(OWNER, "❓ Помощь")["text"])
+        self.press(OWNER, "К счёту")
+        self.press(OWNER, "Сверить дату платежа")
+        self.assertIn("сумму", self.press(OWNER, "❓ Помощь")["text"])
+        stale = self.telegram(OWNER, label="‹ Назад")
+        self.press(OWNER, "‹ Назад")
+        self.invoke(self.telegram(OWNER, text="875.00"))
+        for event in (old_menu, old_legend):
+            event["callback_query"]["message"]["message_id"] = 16
+            self.invoke(event)
+            self.assertIn("часовым поясом", self.api.last(OWNER)["text"])
+            self.press(OWNER, "‹ Назад")
+        self.assertIn("часовым поясом", self.press(OWNER, "❓ Помощь")["text"])
+        self.press(OWNER, "‹ Назад")
+        self.invoke(self.telegram(OWNER, text="2030-12-01 00:01:00+03:00"))
+        self.assertIn("Оплата 01.12.2030", self.api.last(OWNER)["text"])
+        self.invoke(stale)
+        self.assertIn("устарел", self.api.last(OWNER)["text"])
+        self.assertNotIn("Номер LIFE PAY", self.api.last(OWNER)["text"])
+
+    def test_bill_help_reads_current_state_without_polling_or_repeating_cancellation(self):
+        self.invoke(self.confirmation())
+        with patch.object(self.provider, "status", wraps=self.provider.status) as status, \
+                patch.object(self.provider, "cancel", create=True) as cancel:
+            help_card = self.press(TRAINER, "❓ Помощь")
+            self.assertIn("Скопировать ссылку", help_card["text"])
+            self.assertNotIn(self.provider.link(1), str(help_card))
+            self.press(TRAINER, "К счёту")
+            self.press(TRAINER, "Отменить счёт")
+            stale = self.telegram(TRAINER, label="Подтвердить отмену")
+            self.assertIn("отмен", self.press(TRAINER, "❓ Помощь")["text"])
+            self.press(TRAINER, "К подтверждению отмены")
+            self.invoke(stale)
+            self.press(TRAINER, "‹ Назад")
+            self.now += 3601
+            self.assertIn("Срок ссылки истёк", self.press(TRAINER, "❓ Помощь")["text"])
+            self.press(TRAINER, "К счёту")
+            status.assert_not_called()
+            cancel.assert_not_called()
+            self.provider.paid.add("1")
+            self.press(TRAINER, "Обновить статус")
+            self.assertIn("Оплачено", self.press(TRAINER, "❓ Помощь")["text"])
+            self.assertNotIn("Чек сверен", self.api.last(TRAINER)["text"])
+            self.press(TRAINER, "К счёту")
+            status.assert_called_once_with("1")
+            self.assertEqual(len(self.provider.creations), 1)
+
     def test_cancel_requires_confirmation_and_verifies_the_same_bill(self):
         self.invoke(self.confirmation())
         calls = []
@@ -972,6 +1229,8 @@ class RowTests(unittest.TestCase):
         self.assertIn(self.provider.link(1), self.api.last(OWNER)["text"])
         self.invoke(confirm)
         self.assertIn(self.provider.link(1), self.api.last(OWNER)["text"])
+        self.assertNotIn(self.provider.link(1), str(self.press(OWNER, "❓ Помощь")))
+        self.assertIn(self.provider.link(1), self.press(OWNER, "К счёту")["text"])
         self.assertEqual(len(self.provider.creations), 1)
 
     def test_revoked_additional_trainer_returns_to_initial_screen_on_pause(self):
@@ -1065,7 +1324,9 @@ class RowTests(unittest.TestCase):
                 self.invoke(event)
             return result
 
-        for path in (("Мои счета",), ("Мои счета", "В меню"),
+        for path in (("Мои счета",), ("Мои счета", "В меню"), ("❓ Помощь",),
+                     ("❓ Помощь", "Как выставить счёт"), ("Мои счета", "❓ Помощь"),
+                     ("Новый счёт", "875 ₽", "❓ Помощь"),
                      ("Мои счета", "Все месяцы ▾"), ("Мои счета", "Все месяцы ▾", "Изменить год"),
                      ("Новый счёт", "875 ₽")):
             self.invoke(self.telegram(TRAINER))

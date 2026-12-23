@@ -14,6 +14,12 @@ CONFIRM_LABEL = "Получить ссылку"
 CANCEL_OFFER_LABEL = "Отменить счёт"
 CANCEL_LABEL = "Подтвердить отмену"
 REPORT_LABEL = "Отчёт за месяц"
+HELP = "❓ Помощь"
+REPORT_GUIDE = ("Выберите месяц оплаты по Москве. В списке видны и неоплаченные счета. "
+                "«Обновить» перечитывает данные бота без запроса в LIFE PAY.")
+TOTAL_GUIDE = ("В итог входят подтверждённые оплаты по ссылкам основного Менеджера. "
+               "Каждый платёж учитывается один раз за месяц оплаты по Москве. "
+               "Оплаты по ссылкам дополнительных сотрудников в итог не входят.")
 RECEIPT_LABELS = {"manual_ok": "Чек сверен", "problem": "Ошибка в чеке"}
 ACCESS_HINT = "Доступ выдаёт владелец ZvenFit."
 DELIVERY = {"manual":"Ручная отправка", "queued":"Передано имитатору почты",
@@ -40,6 +46,10 @@ def field(key, label, type_="text", **opts):
 
 def screen(title, text=(), buttons=(), **extra):
     return {"title":title,"text":list(text),"buttons":list(buttons),**extra}
+
+
+def status_guide(marks):
+    return "\n".join(f"{icon}  {label}" for icon, label in marks.values())
 
 
 def need_id(value):
@@ -118,22 +128,22 @@ class Chat:
             month = p.get("month")
             if month is None:
                 month = datetime.fromtimestamp(self.b.clock(), MOSCOW).strftime("%Y-%m")
+            if p.get("legend") is True:
+                return screen("Помощь · Отчёт за месяц", [REPORT_GUIDE, "", TOTAL_GUIDE, "", status_guide(REPORT_MARKS)],
+                              [button("К отчёту", "report", {"month": month, "page": p.get("page", 0)})])
             with measure("report"):
                 result = self.b.monthly_report(month, p.get("page", 0))
             page, pages = result["page"], result["pages"]
             filters = {"month": month}
             controls = []
             marks = dict(REPORT_MARKS.values())
-            if p.get("legend") is True:
-                return screen("Значки статусов", [f"{icon}  {label}" for icon, label in marks.items()],
-                              [button("К отчёту", "report", {**filters, "page":page})])
             if page > 0:
                 controls.append(button(f"‹ Стр. {page}", "report", {**filters, "page":page-1}))
             if page+1 < pages:
                 controls.append(button(f"Стр. {page+2} ›", "report", {**filters, "page":page+1}))
-            controls.append(button("ⓘ Значки", "report", {**filters, "page":page, "legend":True}))
             controls.extend([button("Обновить", "report", {**filters, "page":page}),
                              button("Выбрать другой месяц", "pick_month", {**filters, "page": page})])
+            controls.append(button(HELP, "report", {**filters, "page":page, "legend":True}))
             label = f"Счетов в списке: {result['count']}" if result["count"] else "Счетов за месяц нет."
             if pages > 1:
                 label += f" · Страница {page+1} из {pages}"
@@ -150,7 +160,10 @@ class Chat:
             if order_picker:
                 return self.period_picker(action, p, target="orders")
             if p.get("legend") is True:
-                return screen("Значки статусов", [f"{icon}  {label}" for icon, label in ORDER_MARKS.values()],
+                title = "Все счета" if self.can_view_all(actor) else "Мои счета"
+                return screen("Помощь · " + title, [
+                    "Выберите месяц выставления вверху списка. Чтобы снять фильтр, выберите «Все месяцы».",
+                    "Откройте счёт, чтобы узнать подробности и проверить статус.", "", status_guide(ORDER_MARKS)],
                               [button("К списку счетов", "orders", {k: p[k] for k in ("month", "page") if k in p})])
             return self.order_list(actor, p.get("month"), p.get("page", 0))
         if action == "new":
@@ -325,6 +338,14 @@ class Chat:
             origin["month"] = month
         picker = {**origin, **({"scope": "orders"} if is_orders else {})}
         calendar = {**picker, "year": year}
+        if params.get("legend"):
+            scope = "выставления счёта" if is_orders else "оплаты по Москве"
+            part = "года" if action == "pick_year" else "месяца"
+            return screen("Выбор " + part, [
+                f"Здесь выбирают период {scope}. Сначала выберите год, затем месяц.",
+                "«Все месяцы» снимает фильтр списка." if is_orders else
+                "Если счёт выставили в одном месяце, а оплатили в другом, сумма войдёт в месяц оплаты."],
+                [button("К выбору " + part, action, {k: v for k, v in params.items() if k != "legend"})])
         if action == "pick_month":
             choices = []
             for i, label in enumerate(MONTHS, 1):
@@ -333,6 +354,7 @@ class Chat:
             controls = [button("Изменить год", "pick_year", calendar)]
             if is_orders and "month" in origin:
                 controls.append(button("Все месяцы", "orders"))
+            controls.append(button(HELP, action, {**calendar, "legend": True}))
             controls.append(button("К списку счетов" if is_orders else "К отчёту", target, origin))
             title = "Месяц выставления" if is_orders else "Месяц отчёта"
             return screen(f"{title} · {year}", [], choices + controls, period_choices=len(choices))
@@ -347,6 +369,7 @@ class Chat:
             controls.append(button("‹ Раньше", "pick_year", {**calendar, "first":max(1, first-6)}))
         if first < 9994:
             controls.append(button("Позже ›", "pick_year", {**calendar, "first":min(9994, first+6)}))
+        controls.append(button(HELP, action, {**calendar, "first": first, "legend": True}))
         controls.append(button("К месяцам", "pick_month", calendar))
         return screen("Год выставления" if is_orders else "Год отчёта", [], choices + controls, period_choices=len(choices))
 
@@ -369,9 +392,9 @@ class Chat:
             options.append(button(f"Стр. {page+2} ›", "orders", {**filters, "page": page+1}))
         if count:
             caption = f"{first}–{last} из {count}" if result["pages"] > 1 else f"Счетов: {count}"
-            options.append(button("ⓘ Значки", "orders", {**location, "legend":True}))
         else:
             caption = "За этот месяц счетов нет." if month else "Пока нет счетов."
+        options.append(button(HELP, "orders", {**location, "legend":True}))
         options.append(button("В меню", "home"))
         title = "Все счета" if self.can_view_all(actor) else "Мои счета"
         return screen(title, [caption], options, order_list=True, list_page=page)
@@ -396,7 +419,8 @@ class Chat:
                                          button("‹ Назад", "open", ref)],
                           order={"id": order_id}, cancel_target=target)
         now = self.b.clock()
-        status = status_mark(a, now)[1] if a else STATE["draft"]
+        mark = status_mark(a, now) if a else ORDER_MARKS["draft"]
+        status = mark[1] if a else STATE["draft"]
         lines = [] if status == ORDER_MARKS["expired"][1] else ["Оплата: " + status]
         if a and a.get("cancel_requested") and state in ("review", "unknown"):
             lines.append("Отмена не подтверждена. Обновите статус перед дальнейшими действиями.")
@@ -491,6 +515,7 @@ class Chat:
         else:
             lines.append(order["description"])
         return screen(title, lines, options, order=public, invoice_confirmation=confirmation,
+                      order_mark=mark, cancel_pending=bool(a and a.get("cancel_requested") and state in ("review", "unknown")),
                       paid_attempt_id=paid_attempt_id, cancel_offer=target, local_refresh=local_refresh)
 
     def admin_action(self, order_id, action, p):

@@ -12,9 +12,10 @@ from decimal import Decimal
 from pathlib import Path
 
 from billing import Denied, rubles
-from chat import (CANCEL_LABEL, CONFIRM_LABEL, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, AccessRequired,
+from chat import (CANCEL_LABEL, CONFIRM_LABEL, HELP, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, AccessRequired,
                   access_request, button, field, screen)
 from database import connection
+from telegram_help import FIELD_HELP, help_button, help_screen
 from telegram_transport import TelegramAPI, TelegramAPIError, TelegramNotSent
 
 UPDATE_RETENTION = 2 * 86400  # Telegram queues unconfirmed updates for up to 24 hours.
@@ -121,7 +122,10 @@ class TelegramBot:
                   "action": action, "params": params or {}}
         if request_key is not None:
             update["request_key"] = request_key
-        return self.chat.handle(update)
+        result = self.chat.handle(update)
+        if action == "home" and not result.get("copy_id"):
+            result["buttons"].append(help_button("menu"))
+        return result
 
     @staticmethod
     def active_button(db, actor, button_key, now):
@@ -234,6 +238,7 @@ class TelegramBot:
         gate = payload.pop("_gate", None)
         needs_admin = payload.pop("_admin", False)
         offer_link = payload.pop("_offer_link", False)
+        prompt = payload.pop("_prompt", None)
         actor = payload["chat_id"]
         allow_confirmation = False
         replacement = None
@@ -244,7 +249,7 @@ class TelegramBot:
                 scope, params = gate
                 if offer_link or scope == "copy":
                     allow_confirmation = self.refresh_payment_card(payload, actor, params)
-                elif scope == "report":
+                elif scope in ("report", "help"):
                     replacement = self.screen_for(actor, scope, params, None)
                 else:
                     self.call_chat(actor, scope, params)
@@ -254,9 +259,12 @@ class TelegramBot:
             payload["text"] = "Действие сейчас недоступно. Откройте /start."
             payload["reply_markup"] = {"inline_keyboard": []}
         with connection(self.path, write=True) as db:
+            if prompt and not self.current_prompt(db, actor, prompt):
+                db.execute("UPDATE telegram_updates SET reply=NULL WHERE update_id=?", (uid,))
+                return
             # Keep identical keyboards stable across ambiguous edits. A changed
             # report may also need different page buttons, so persist both together.
-            if replacement is not None and self.message_text(replacement) != payload["text"]:
+            if replacement is not None and self.screen_changed(replacement, payload):
                 refreshed = self.render(db, actor, message_id, replacement, self.clock())
                 reply = json.dumps(refreshed)
                 db.execute("UPDATE telegram_updates SET reply=? WHERE update_id=?", (reply, uid))
@@ -350,10 +358,18 @@ class TelegramBot:
     def clear_form(db, actor):
         db.execute("DELETE FROM telegram_forms WHERE actor=?", (actor,))
 
-    @staticmethod
-    def get_form(db, actor):
-        row = db.execute("SELECT form FROM telegram_forms WHERE actor=?", (actor,)).fetchone()
+    def get_form(self, db, actor):
+        row = db.execute("SELECT form FROM telegram_forms WHERE actor=? AND expires_at>?",
+                         (actor, self.clock())).fetchone()
         return json.loads(row["form"]) if row else None
+
+    def current_prompt(self, db, actor, prompt):
+        form = self.get_form(db, actor)
+        return bool(form and form.get("fields") and prompt == self.prompt_ref(form))
+
+    @staticmethod
+    def prompt_ref(form):
+        return [form["id"], form["position"], bool(form.get("help"))]
 
     @staticmethod
     def save_form(db, actor, form, now):
@@ -385,16 +401,36 @@ class TelegramBot:
                 if form and form["action"] == "cancel_bill":
                     self.clear_form(db, actor)
                     return self.home(actor, show_id=True)
+                if form and form.get("help"):
+                    self.check_current_field(actor, form)
+                    return self.prompt(db, actor, form, now)
                 if form is not None:
                     return self.accept_field(db, actor, form, text, False, now)
                 result = self.home(actor)
                 result["text"].insert(0, "Выберите действие кнопкой.")
                 return result
             action, params = spec["action"], spec["params"]
-            if action in ("field_skip", "field_cancel"):
+            if action == "help" or params.get("legend"):
+                # Another message may still have a help button. Keep the active
+                # input, even when the tap came from an older menu.
+                form = self.get_form(db, actor)
+                if form and form.get("fields"):
+                    self.check_current_field(actor, form)
+                    form["help"] = True
+                    return self.prompt(db, actor, form, now)
+                if form and form["action"] == "choose_amount":
+                    return self.screen_for(actor, "help", {"topic": "amount", "order_id": form["order_id"]}, None)
+                # Leaving a cancellation confirmation must invalidate its token.
+            if action in ("field_skip", "field_cancel", "field_help", "field_back"):
                 form = self.get_form(db, actor)
                 if not form or (form.get("id"), form.get("position")) != (params["id"], params["position"]):
+                    if action in ("field_help", "field_back"):
+                        return screen("Ввод завершён или устарел", ["Откройте нужный шаг заново."], [MENU])
                     return None
+                if action in ("field_help", "field_back") or form.get("help"):
+                    self.check_current_field(actor, form)
+                    form["help"] = action != "field_back"
+                    return self.prompt(db, actor, form, now)
                 if action == "field_cancel":
                     if form["position"] > 0:
                         form["position"] -= 1
@@ -483,19 +519,30 @@ class TelegramBot:
             "paid_at": "Введите дату и время из истории платежей с часовым поясом, например 2026-11-28 14:30:00+03:00.",
         }.get(field["key"], field.get("label", "Введите значение.")))
         ref = {"id": form["id"], "position": form["position"]}
+        gate = ["choices", {"order_id": params["order_id"]}] if action in PRICE_FORM_ACTIONS else None
+        if action == "set_issuer":
+            gate = ["issuer_access", {}]
+        self.save_form(db, actor, form, now)
+        context = dict(_admin=action == "reconcile_payment", _gate=gate, _prompt=self.prompt_ref(form))
+        if form.get("help"):
+            title, text = FIELD_HELP[field["key"]]
+            return screen(title, [text, "", "Чтобы продолжить ввод, нажмите «‹ Назад»."],
+                          [button("‹ Назад", "field_back", ref)], **context)
         options = []
         if not field.get("required"):
             options.append(button("Без пометки", "field_skip", ref))
+        options.append(button("Что делать?" if error else HELP, "field_help", ref))
         options.append(button("‹ Назад", "field_cancel", ref))
-        self.save_form(db, actor, form, now)
-        gate = ["choices", {"order_id": params["order_id"]}] if action in PRICE_FORM_ACTIONS else None
-        return screen(title, lines, options, _admin=action == "reconcile_payment", _gate=gate)
+        return screen(title, lines, options, **context)
+
+    def check_current_field(self, actor, form):
+        inputs = {field["key"] for field in form["fields"]}
+        self.check_form_access(actor, form["action"], {k: v for k, v in form["params"].items() if k not in inputs})
 
     def accept_field(self, db, actor, form, value, skip, now):
         action, params = form["action"], form["params"]
         field = form["fields"][form["position"]]
-        self.check_form_access(actor, action, {k: v for k, v in params.items()
-                                              if k not in {part["key"] for part in form["fields"]}})
+        self.check_current_field(actor, form)
         if skip and field.get("required"):
             raise ValueError("Обязательное поле")
         try:
@@ -510,6 +557,10 @@ class TelegramBot:
         return self.screen_for(actor, action, params, form["id"])
 
     def screen_for(self, actor, action, params, button_key):
+        if action == "help":
+            result = help_screen(self, actor, params)
+            result["_gate"] = ["help", params]
+            return result
         if action == "invoice_price":
             action = "price"
         if action not in ACTIONS:
@@ -535,13 +586,19 @@ class TelegramBot:
                 # Confirm is an issuing action. The administrator's list and
                 # the cards opened from it are the reconciliation interface.
                 result["_offer_link"] = result.get("invoice_confirmation") or action in ("approved_issue", "confirm", "copy") or (
-                    action == "open" and actor != self.chat.b.staff.admin)
+                    action == "open" and (actor != self.chat.b.staff.admin or params.get("own_link", False)))
                 if result.get("cancel_target"):
                     ref["cancel_target"] = result["cancel_target"]
                     result["_offer_link"] = False
             result["buttons"] = [option for option in result["buttons"] if option["action"] != "copy"]
             if result["buttons"] and result["buttons"][-1]["action"] == "orders":
                 result["buttons"][-1] = [result["buttons"][-1], MENU]
+            if result.get("order_mark") or result.get("cancel_target"):
+                back = {**ref, **{k: params[k] for k in ("list_month", "list_page") if k in params}}
+                if actor == self.chat.b.staff.admin:
+                    back["own_link"] = bool(result["_offer_link"])
+                problem = result.get("cancel_pending") or order.get("state") in ("failed", "review", "unknown")
+                result["buttons"].insert(-1, help_button("card", problem=problem, card=back))
         elif action in ("report", "pick_month", "pick_year", "issuer_access", "set_issuer", "orders"):
             if action == "report" and "report_month" in result:
                 params = {**params, "month": result["report_month"]}
@@ -550,7 +607,7 @@ class TelegramBot:
             self.access_list(result, page)
         elif action == "orders":
             result["_admin"] = actor == self.chat.b.staff.admin
-        elif action in ("pick_month", "pick_year"):
+        elif action in ("pick_month", "pick_year") and not params.get("legend"):
             options = result["buttons"]
             count = result["period_choices"]
             result["buttons"] = [options[i:i+3] for i in range(0, count, 3)] + options[count:]
@@ -564,7 +621,8 @@ class TelegramBot:
                         fields=[field("user_id", "Telegram ID сотрудника", required=True)])
                  for label, enabled in (("Разрешить по Telegram ID", True), ("Отключить по Telegram ID", False))]
         result["text"] = [f"С правом выставления ссылок: {result['issuer_count']}."]
-        result["buttons"] = self.page(changes, "issuer_access", page) + by_id + [MENU]
+        result["buttons"] = self.page(changes, "issuer_access", page) + by_id + [
+            help_button("permissions", page=page), MENU]
 
     @staticmethod
     def page(rows, action, page):
@@ -581,17 +639,19 @@ class TelegramBot:
         keyboard = []
         options = list(result["buttons"])
         if price_buttons(options):
-            options = [options[index:index + 2] for index in range(0, len(options), 2)] + [MENU]
+            options = [options[index:index + 2] for index in range(0, len(options), 2)]
+            options.extend([help_button("amount", order_id=result["order"]["id"]), MENU])
         for entry in options:
             row = [entry] if isinstance(entry, dict) else entry
             rendered = [self.render_button(db, actor, option, now, digest) for option in row
-                        if option["action"] in ACTIONS | {"pick_month", "field_skip", "field_cancel"}]
+                        if option["action"] in ACTIONS | {"help", "field_help", "field_back", "field_skip", "field_cancel"}]
             if rendered:
                 keyboard.append(rendered)
         if result.get("copy_id"):
             keyboard.append([{"text": "Скопировать Telegram ID", "copy_text": {"text": result["copy_id"]}}])
         return {"chat_id": actor, "message_id": message_id, "text": text,
                 "reply_markup": {"inline_keyboard": keyboard}, "_gate": ["orders", {}] if result.get("trainer_home") else result.get("_gate"),
+                **({"_prompt": result["_prompt"]} if "_prompt" in result else {}),
                 "_admin": result.get("_admin", False),
                 "_offer_link": result.get("_offer_link", False),
                 "link_preview_options": {"is_disabled": True}}
@@ -603,6 +663,15 @@ class TelegramBot:
             return "\n\n".join([title, header, *result["text"][2:]])[:3900]
         limit = 4096 if result.get("invoice_confirmation") else 1200
         return "\n\n".join(filter(None, [title, "\n".join(result["text"])]))[:limit]
+
+    def screen_changed(self, result, payload):
+        if self.message_text(result) != payload["text"]:
+            return True
+        # A change in permissions can affect only the list of help topics.
+        if result["title"] == HELP:
+            previous = [item["text"] for row in payload["reply_markup"]["inline_keyboard"] for item in row]
+            return previous != [option["label"] for option in result["buttons"]]
+        return False
 
     @staticmethod
     def button_spec(option, digest):
