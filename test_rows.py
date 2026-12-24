@@ -5,7 +5,7 @@ from cloud_state import StateUnavailable, StateBusy
 from threading import RLock
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import test_cloud as old
 from test_telegram import OWNER, TRAINER, MANAGER, OTHER
@@ -1246,12 +1246,17 @@ class RowTests(unittest.TestCase):
         self.assertIn(self.provider.link(1), self.press(OTHER, "К счёту")["text"])
         self.assertEqual(len(self.provider.creations), 1)
 
+    def assert_access_keyboard(self, reply, actor):
+        self.assertEqual(reply["reply_markup"]["inline_keyboard"], [
+            [{"text": "Скопировать Telegram ID", "copy_text": {"text": str(actor)}}],
+            [{"text": "🔄 Проверить доступ", "callback_data": ANY}],
+        ])
+
     def test_revoked_replacement_issuer_returns_to_initial_screen_on_pause(self):
         self.invoke(self.telegram(OTHER))
         initial = self.api.last(OTHER)
         self.assertIn(f"Ваш Telegram ID — {OTHER}", initial["text"])
-        self.assertEqual(initial["reply_markup"]["inline_keyboard"],
-                         [[{"text": "Скопировать Telegram ID", "copy_text": {"text": str(OTHER)}}]])
+        self.assert_access_keyboard(initial, OTHER)
         self.staff_action(user=OTHER)
         self.invoke(self.telegram(OTHER))
         orders = self.telegram(OTHER, label="Мои счета")
@@ -1262,7 +1267,7 @@ class RowTests(unittest.TestCase):
         for event in (menu, orders, self.telegram(OTHER)):
             self.invoke(event)
             self.assertEqual(self.api.last(OTHER)["text"], initial["text"])
-            self.assertEqual(self.api.last(OTHER)["reply_markup"], initial["reply_markup"])
+            self.assert_access_keyboard(self.api.last(OTHER), OTHER)
         self.staff_action(user=OTHER)
         self.assertIn(f"ID {OTHER}", self.api.last(OWNER)["text"])
 
@@ -1300,8 +1305,7 @@ class RowTests(unittest.TestCase):
                 self.assertIn(f"Ваш Telegram ID — {TRAINER}", reply["text"])
                 self.assertNotIn("875 ₽", reply["text"])
                 self.assertNotIn(self.provider.link(1), str(reply))
-                self.assertEqual(reply["reply_markup"]["inline_keyboard"],
-                                 [[{"text": "Скопировать Telegram ID", "copy_text": {"text": str(TRAINER)}}]])
+                self.assert_access_keyboard(reply, TRAINER)
             status.assert_not_called()
         self.provider.paid.add("1")
         self.invoke({"messages": [{}]})
@@ -1346,8 +1350,7 @@ class RowTests(unittest.TestCase):
                 reply = replies[0][1]
                 self.assertIn(f"Ваш Telegram ID — {TRAINER}", reply["text"])
                 self.assertNotIn("875 ₽", str(reply))
-                self.assertEqual(reply["reply_markup"]["inline_keyboard"],
-                                 [[{"text": "Скопировать Telegram ID", "copy_text": {"text": str(TRAINER)}}]])
+                self.assert_access_keyboard(reply, TRAINER)
             self.staff_action(user=TRAINER)
         self.assertEqual(len(self.provider.creations), 1)
 
