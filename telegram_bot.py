@@ -28,9 +28,10 @@ CONFIRM_ACTIONS = ("confirm", "confirm_invoice")
 CARD_VERSION = "card-v2:"
 CARD_BUTTONS = {CONFIRM_LABEL, CANCEL_LABEL, *RECEIPT_LABELS.values()}
 ORDER_OPEN_KEYS = ("order_id", "paid_attempt_id", "list_page", "list_month")
-ACTIONS = {"home", "new", "approved_issue", "choices", "price", "orders", "open", "confirm", "copy", "cancel_bill",
+STAFF_ACTIONS = {"employees", "staff_role", "staff_preview", "staff_change"}
+ACTIONS = {*STAFF_ACTIONS, "home", "new", "approved_issue", "choices", "price", "orders", "open", "confirm", "copy", "cancel_bill",
            "report", "pick_month", "pick_year", "issuer_access", "set_issuer", "manual_receipt", "reconcile_payment", "simulate_paid"}
-ONE_SHOT = {"new", "approved_issue", *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS, "set_issuer", "manual_receipt", "reconcile_payment",
+ONE_SHOT = {"staff_change", "staff_preview", "new", "approved_issue", *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS, "set_issuer", "manual_receipt", "reconcile_payment",
             "field_skip", "field_cancel", "simulate_paid", "cancel_bill"}
 MENU = button("В меню", "home")
 
@@ -243,7 +244,7 @@ class TelegramBot:
         allow_confirmation = False
         replacement = None
         try:
-            if needs_admin and actor != self.chat.b.staff.admin:
+            if needs_admin and not self.chat.can_reconcile(actor):
                 raise Denied("Сверка недоступна")
             if gate:
                 scope, params = gate
@@ -398,7 +399,7 @@ class TelegramBot:
                     result = self.screen_for(actor, "choices", {"order_id": form["order_id"]}, None)
                     result["text"].insert(0, "Выберите сумму кнопкой.")
                     return result
-                if form and form["action"] == "cancel_bill":
+                if form and form["action"] in ("cancel_bill", "staff_change"):
                     self.clear_form(db, actor)
                     return self.home(actor, show_id=True)
                 if form and form.get("help"):
@@ -442,6 +443,8 @@ class TelegramBot:
                     if form["action"] == "reconcile_payment":
                         ref = {key: form["params"][key] for key in ORDER_OPEN_KEYS if key in form["params"]}
                         return self.screen_for(actor, "open", ref, None)
+                    if form["action"] == "staff_preview":
+                        return self.screen_for(actor, "staff_role", {"role": form["params"]["role"]}, None)
                     return self.screen_for(actor, "issuer_access", {}, None)
                 return self.accept_field(db, actor, form, "", True, now)
             self.clear_form(db, actor)
@@ -488,6 +491,8 @@ class TelegramBot:
             if not isinstance(variant, str) or variant not in self.chat.b.prices:
                 raise ValueError("Цена изменилась. Выберите сумму заново")
             self.call_chat(actor, "choices", {"order_id": params["order_id"]})
+        elif action == "staff_preview":
+            self.chat.b.staff.check(actor, **params)
         elif action == "set_issuer":
             current = self.call_chat(actor, "issuer_access")
             if params.get("revision") != current["issuer_revision"]:
@@ -505,9 +510,13 @@ class TelegramBot:
         titles = {
             "set_issuer": "Разрешить выставлять ссылки" if params.get("enabled") else "Отозвать право выставлять ссылки",
             "reconcile_payment": "Сверка оплаты",
+            "staff_preview": "Назначение сотрудника",
         }
         title = ("Новый счёт · " + rubles(self.chat.b.prices[params["variant"]])
                  if action in PRICE_FORM_ACTIONS else titles[action])
+        if action == "staff_preview":
+            from employees import ROLES
+            title = "Назначение · " + ROLES[params["role"]]
         lines = [error] if error else []
         if action == "reconcile_payment":
             lines.append("Номер LIFE PAY — " + params["number"])
@@ -522,10 +531,15 @@ class TelegramBot:
         gate = ["choices", {"order_id": params["order_id"]}] if action in PRICE_FORM_ACTIONS else None
         if action == "set_issuer":
             gate = ["issuer_access", {}]
+        if action == "staff_preview":
+            gate = ["staff_role", {"role": params["role"]}]
         self.save_form(db, actor, form, now)
         context = dict(_admin=action == "reconcile_payment", _gate=gate, _prompt=self.prompt_ref(form))
         if form.get("help"):
             title, text = FIELD_HELP[field["key"]]
+            if action == "staff_preview":
+                from telegram_help import STAFF_ID_HELP
+                text = STAFF_ID_HELP
             return screen(title, [text, "", "Чтобы продолжить ввод, нажмите «‹ Назад»."],
                           [button("‹ Назад", "field_back", ref)], **context)
         options = []
@@ -547,6 +561,8 @@ class TelegramBot:
             raise ValueError("Обязательное поле")
         try:
             value = field_value(field["key"], value) if not skip else ""
+            if action == "staff_preview":
+                self.chat.b.staff.candidate(value)
         except ValueError as error:
             return self.prompt(db, actor, form, now, str(error))
         params[field["key"]] = value
@@ -557,6 +573,12 @@ class TelegramBot:
         return self.screen_for(actor, action, params, form["id"])
 
     def screen_for(self, actor, action, params, button_key):
+        if action in STAFF_ACTIONS and hasattr(self.chat.b.staff, "roles"):
+            from employees import employee_screen
+            result = employee_screen(self, actor, action, params)
+            # A delivery retry may refresh a screen, never apply a change again.
+            result["_gate"] = (["employees", {}] if action == "staff_change" else [action, params])
+            return result
         if action == "help":
             result = help_screen(self, actor, params)
             result["_gate"] = ["help", params]
@@ -582,11 +604,11 @@ class TelegramBot:
                 if result.get("paid_attempt_id") is not None:
                     ref["paid_attempt_id"] = result["paid_attempt_id"]
                 result["_gate"] = ["open", ref]
-                result["_admin"] = actor == self.chat.b.staff.admin
+                result["_admin"] = self.chat.can_reconcile(actor)
                 # Confirm is an issuing action. The administrator's list and
                 # the cards opened from it are the reconciliation interface.
                 result["_offer_link"] = result.get("invoice_confirmation") or action in ("approved_issue", "confirm", "copy") or (
-                    action == "open" and (actor != self.chat.b.staff.admin or params.get("own_link", False)))
+                    action == "open" and (not self.chat.can_reconcile(actor) or params.get("own_link", False)))
                 if result.get("cancel_target"):
                     ref["cancel_target"] = result["cancel_target"]
                     result["_offer_link"] = False
@@ -595,7 +617,7 @@ class TelegramBot:
                 result["buttons"][-1] = [result["buttons"][-1], MENU]
             if result.get("order_mark") or result.get("cancel_target"):
                 back = {**ref, **{k: params[k] for k in ("list_month", "list_page") if k in params}}
-                if actor == self.chat.b.staff.admin:
+                if self.chat.can_reconcile(actor):
                     back["own_link"] = bool(result["_offer_link"])
                 problem = result.get("cancel_pending") or order.get("state") in ("failed", "review", "unknown")
                 result["buttons"].insert(-1, help_button("card", problem=problem, card=back))
@@ -606,7 +628,7 @@ class TelegramBot:
         if action in ("issuer_access", "set_issuer"):
             self.access_list(result, page)
         elif action == "orders":
-            result["_admin"] = actor == self.chat.b.staff.admin
+            result["_admin"] = self.chat.can_reconcile(actor)
         elif action in ("pick_month", "pick_year") and not params.get("legend"):
             options = result["buttons"]
             count = result["period_choices"]

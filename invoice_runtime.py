@@ -8,6 +8,7 @@ import secrets
 import time
 
 from billing import Billing, Denied
+from employees import CONTROL, vacant, remember_start
 from chat import Chat, CANCEL_LABEL, CANCEL_OFFER_LABEL, CONFIRM_LABEL, AccessRequired, access_request
 from cloud_state import StateBusy, StateUnavailable, retry_state_change, state_time_remaining
 from invoice_billing import RowBilling, sequence
@@ -18,8 +19,6 @@ from telegram_bot import (TelegramBot, BUTTON_TTL, FORM_TTL, UPDATE_RETENTION, O
                           private_event, update_number)
 from telegram_timing import telegram_request
 from telegram_transport import TelegramAPIError, TelegramNotSent
-
-CONTROL = key("control", "runtime")
 
 
 def mode(config):
@@ -33,6 +32,10 @@ class Dialogue(TelegramBot):
 
     def render(self, db, actor, message_id, result, now):
         payload = super().render(db, actor, message_id, result, now)
+        payload["_grant"] = self.chat.b.staff.grant(actor)
+        if (result.get("_gate") or [None])[0] == "staff_preview":
+            # A later preview can supersede this confirmation without changing the role.
+            payload["_prompt"] = self.get_form(db, actor)
         # Older releases replay the saved keyboard verbatim. Keep cancellation
         # controls private until this version has rechecked the current card.
         if result.get("cancel_offer") or result.get("cancel_target"):
@@ -49,18 +52,15 @@ class Dialogue(TelegramBot):
         if result.get("order_list"):
             # The trainer's home screen also uses the "orders" permission.
             payload["_order_list"] = payload["_gate"][1]
-            if actor == self.chat.b.staff.owner and not payload["_admin"]:
-                # "orders" also permits an issuer's own list. Use the owner-only
-                # permission understood by previous rows-v1 releases on redelivery.
-                payload["_gate"] = ["issuer_access", {}]
         return payload
 
     def render_button(self, db, actor, option, now, digest):
         token = "z" + secrets.token_urlsafe(18)
         spec = self.button_spec(option, digest)
-        if spec["action"] == "cancel_bill":
-            self.save_form(db, actor, {"action": "cancel_bill", "id": token}, now)
-        db.put("buttons", actor, token, {"spec": spec, "expires_at": now + BUTTON_TTL})
+        if spec["action"] in ("cancel_bill", "staff_change"):
+            self.save_form(db, actor, {"action": spec["action"], "id": token}, now)
+        db.put("buttons", actor, token, {"spec": spec, "grant": self.chat.b.staff.grant(actor),
+                                          "expires_at": now + BUTTON_TTL})
         return {"text": option["label"][:80], "callback_data": token}
 
     def clear_form(self, db, actor):
@@ -68,10 +68,17 @@ class Dialogue(TelegramBot):
 
     def get_form(self, db, actor):
         row = db.get("forms", actor)
-        return row["form"] if row and row["expires_at"] > self.clock() else None
+        if row and row["expires_at"] > self.clock() and row.get("grant") == self.chat.b.staff.grant(actor):
+            return row["form"]
 
     def save_form(self, db, actor, form, now):
-        db.put("forms", actor, "", {"form": form, "expires_at": now + FORM_TTL})
+        db.put("forms", actor, "", {"form": form, "grant": self.chat.b.staff.grant(actor),
+                                      "expires_at": now + FORM_TTL})
+
+    def current_prompt(self, db, actor, prompt):
+        if isinstance(prompt, dict) and prompt.get("action") == "staff_change":
+            return self.get_form(db, actor) == prompt
+        return super().current_prompt(db, actor, prompt)
 
     def cancel_buttons(self, db, actor):
         for token, button in db.scan("buttons", actor):
@@ -85,12 +92,12 @@ class Runtime:
         self.clock, self.deadline, self.release = clock, deadline, release
         self.finish_deadline = deadline + 17
         self.login = login
-        self.binding = [account_fingerprint(login, api.bot_id), config.staff.trainer]
+        self.binding = [account_fingerprint(login, api.bot_id), config.staff.owner]
         self.owner = secrets.token_hex(16)
 
     def check(self, db, *, live=True):
         control = db.get(*CONTROL)
-        if not control or control["binding"] != self.binding or control["schema"] != 1:
+        if not control or control["binding"] != self.binding or control["schema"] != 2:
             raise StateUnavailable("Не подтверждена привязка рабочей базы")
         if live and (control["active"] != self.release or control["mode"] != mode(self.config)):
             raise StateUnavailable("Версия не активна")
@@ -114,7 +121,7 @@ class Runtime:
                                   self.finish_deadline, retryable=self.store.retryable)
 
     def initial_control(self):
-        return {"binding": self.binding, "schema": 1, "active": self.release, "mode": "paused",
+        return {"binding": self.binding, "schema": 2, "employees": vacant(), "active": self.release, "mode": "paused",
                 "generation": secrets.token_hex(16)}
 
     def initialize(self, db):
@@ -128,19 +135,28 @@ class Runtime:
         db.put(*CONTROL, self.initial_control())
         for name in ("order", "attempt"):
             db.put("control", "counter", name, 0)
-        db.put("access", "issuers", self.config.staff.trainer, {"enabled": True, "revision": 0})
 
     def verify(self, db):
         # Validate all table bindings before routing traffic. No scans or archive reads.
-        db.prefetch(CONTROL, key("access", "issuers", self.config.staff.trainer),
+        db.prefetch(CONTROL,
                     key("control", "counter", "order"), key("control", "counter", "attempt"),
-                    *(key(table, "health") for table in TABLES if table not in ("control", "access")))
+                    *(key(table, "health") for table in TABLES if table != "control"))
+        control = db.get(*CONTROL)
+        if control and control.get("schema") == 1:
+            # Preview only. Conversion happens atomically with a paused activation.
+            binding = control.get("binding")
+            if (mode(self.config) != "paused" or not isinstance(binding, list) or len(binding) != 2
+                    or binding[0] != self.binding[0] or type(binding[1]) is not int
+                    or not 0 < binding[1] < 2**52 or binding[1] == self.config.staff.owner
+                    or not db.get("access", "issuers", binding[1])):
+                raise StateUnavailable("Для перехода проверьте привязку базы и выберите паузу")
+            for name in ("order", "attempt"):
+                RowBilling.read_counter(db, name)
+            return control
         control = self.check(db, live=False)
         b = RowBilling(db, self.config, self.clock)
         b.counter("order")
         b.counter("attempt")
-        if b.issuer_status(self.config.staff.trainer) is None:
-            raise StateUnavailable("Утрачена запись прав")
         approval = self.config.approved_issue
         if approval:
             if approval.is_expired(self.clock()) or not b.issuer_status(approval.issuer_id):
@@ -160,6 +176,8 @@ class Runtime:
         for _, flight in db.scan("control", "chat"):
             if flight["until"] > self.clock():
                 raise StateBusy("Дождитесь завершения обработки чатов")
+        if control["schema"] == 1:
+            control = dict(self.initial_control(), legacy_trainer=control["binding"][1])
         db.put(*CONTROL, dict(control, active=self.release, mode=mode(self.config),
                               generation=secrets.token_hex(16), rollback=False))
 
@@ -232,7 +250,7 @@ class Runtime:
             self.check(db)
             b = RowBilling(db, self.config, self.clock)
             order, history = b.details(actor, effect["order_id"])
-            return (b.issuer_status(actor) and b.can_issue_order(actor, order)
+            return (effect["grant"] == b.staff.grant(actor) and b.issuer_status(actor) and b.can_issue_order(actor, order)
                     and history[0]["id"] == effect["attempt"] and not history[0]["number"]
                     and not (b.approved_issue and b.approved_issue.is_expired(self.clock())))
         response = None
@@ -273,7 +291,7 @@ class Runtime:
         button = key("buttons", actor, token)
         def prepare(db):
             now = self.clock()
-            keys = [CONTROL, lock, update, key("access", "issuers", actor)]
+            keys = [CONTROL, lock, update]
             if callback:
                 keys.extend([cb, button, cursor])
             db.prefetch(*keys)
@@ -291,13 +309,18 @@ class Runtime:
                 return None, bool(previous.get("stale"))
             b = RowBilling(db, self.config, self.clock)
             bot = Dialogue(b, self.api)
+            if not previous and not callback and isinstance(message, str) and message.split() and (
+                    message.split()[0].split("@")[0] == "/start"):
+                remember_start(db, actor, event["message"]["from"], now)
             expires = now + UPDATE_RETENTION
             if previous:
                 if mid and (db.get(*cursor) or {}).get("uid") != uid:
                     return None, False
                 record = previous
                 payload = record.get("payload")
-                if record.get("order"):
+                if record.get("grant") != b.staff.grant(actor):
+                    payload = bot.render(db, actor, mid, bot.home(actor, show_id=True), now)
+                elif record.get("order"):
                     payload = self.order_reply(bot, db, actor, mid, record)
                 elif payload and "_prompt" in payload and not bot.current_prompt(db, actor, payload["_prompt"]):
                     # Forms are shared by all messages in the chat. A newer
@@ -309,12 +332,20 @@ class Runtime:
             else:
                 button_row = db.get(*button) if callback else None
                 spec = button_row["spec"] if button_row and button_row["expires_at"] > now else None
+                changed = bool(spec and button_row.get("grant") != b.staff.grant(actor))
+                if changed:
+                    spec = None
                 if spec and spec["action"] == "cancel_bill":
                     if (spec.get("presented") != CARD_VERSION or
                             bot.get_form(db, actor) != {"action": "cancel_bill", "id": token}):
                         spec = None
+                if spec and spec["action"] == "staff_change" and (
+                        bot.get_form(db, actor) != {"action": "staff_change", "id": token}):
+                    spec = None
                 stale = bool(callback and not spec)
                 result = None if stale else bot.dispatch(db, actor, message, spec, token, now)
+                if changed:
+                    result = bot.home(actor, show_id=True)
                 if spec and spec["action"] in ONE_SHOT:
                     db.delete(*button)
                 payload = None
@@ -322,7 +353,8 @@ class Runtime:
                     if price_buttons(result["buttons"]):
                         bot.save_form(db, actor, {"action": "choose_amount", "order_id": result["order"]["id"]}, now)
                     payload = bot.render(db, actor, mid, result, now)
-                record = {"actor": actor, "callback": callback, "stale": stale, "expires_at": expires}
+                record = {"actor": actor, "grant": b.staff.grant(actor), "callback": callback,
+                          "stale": stale, "expires_at": expires}
                 if callback:
                     db.put(*cb, {"uid": uid, "expires_at": expires})
                 if mid and (payload or b.effect):
@@ -368,7 +400,7 @@ class Runtime:
     def recheck(self, bot, db, payload):
         gate, actor = payload.get("_gate"), payload["chat_id"]
         try:
-            if payload.get("_admin") and actor != self.config.staff.admin:
+            if payload.get("_admin") and not bot.chat.b.can_reconcile(actor):
                 raise Denied()
             if payload.get("_trainer_home"):
                 home = bot.home(actor, show_id=True)
@@ -377,10 +409,9 @@ class Runtime:
                 action, params = gate
                 result = bot.screen_for(actor, action, params, None)
                 if "_order_list" in payload:
-                    if action == "issuer_access":
-                        result = bot.screen_for(actor, "orders", payload["_order_list"], None)
                     return bot.render(db, actor, payload["message_id"], result, self.clock())
-                if action in ("report", "help") and bot.screen_changed(result, payload):
+                if (action in ("report", "help", "employees", "staff_role") and "_prompt" not in payload
+                        and bot.screen_changed(result, payload)):
                     return bot.render(db, actor, payload["message_id"], result, self.clock())
         except AccessRequired:
             return bot.render(db, actor, payload["message_id"], access_request(actor), self.clock())
@@ -391,6 +422,8 @@ class Runtime:
 
     def order_reply(self, bot, db, actor, mid, record):
         try:
+            if record.get("grant") != bot.chat.b.staff.grant(actor):
+                raise Denied()
             params = {"order_id": record["order"], "own_link": record.get("issuing", False),
                       **record.get("list_origin", {})}
             result = bot.screen_for(actor, "open", params, None)
@@ -408,7 +441,7 @@ class Runtime:
         bot = Dialogue(RowBilling(db, self.config, self.clock), self.api)
         payload = self.outgoing(saved)
         try:
-            if saved.get("_admin") and actor != self.config.staff.admin:
+            if saved.get("_admin") and not bot.chat.b.can_reconcile(actor):
                 raise Denied()
             current = bot.screen_for(actor, "open", params, None)
             # The author may have issued the bill between preparing this draft and delivery.
@@ -449,25 +482,27 @@ class Runtime:
         return payload, attested
 
     def deliver(self, saved, actor, mid, update, lock):
-        action, params = saved.get("_gate") or (None, {})
-        orders = action == "orders" or params.get("scope") == "orders"
-        issuer_screen = action == "choices" or (orders and actor != self.config.staff.admin)
+        action = (saved.get("_gate") or (None, {}))[0]
 
         def owned(db):
             if (db.get(*lock) or {}).get("owner") != self.owner:
                 raise StateUnavailable("Чат уже обрабатывается другим вызовом")
 
         def prepare(db, *, send=False):
-            db.prefetch(CONTROL, lock, update, key("access", "issuers", actor))
+            db.prefetch(CONTROL, lock, update)
             self.check(db)
             owned(db)
             if send:
                 # A fallback send is a new effect. Build it from the original, link-free
                 # screen under the same authorization check as its durable claim.
                 db.put(*update, dict(db.get(*update), pending=False, payload=None))
+            billing = RowBilling(db, self.config, self.clock)
+            if saved.get("_grant") != billing.staff.grant(actor):
+                bot = Dialogue(billing, self.api)
+                current = bot.render(db, actor, mid, bot.home(actor, show_id=True), self.clock())
+                return self.outgoing(current), []
             if action == "open":
                 return self.payment_card(db, saved)
-            billing = RowBilling(db, self.config, self.clock)
             # Admission already built the home screen. Only a fallback after
             # a failed edit needs another render in the same invocation.
             if action != "help" and (not send or (mid is None and saved.get("_trainer_home"))) and billing.issuer_status(actor):
@@ -479,7 +514,7 @@ class Runtime:
         delivered, sending, retry = False, False, True
         try:
             state_time_remaining(self.deadline)
-            if mid and (action in ("open", "help") or issuer_screen):
+            if mid and (actor != self.config.staff.owner or action in ("open", "help", "orders")):
                 payload, presented = self.transaction(prepare)
             else:
                 payload = self.outgoing(saved)
@@ -531,7 +566,7 @@ class Runtime:
 def run_event(event, store, settings, api, provider, login, release, *, clock=time.time, deadline=None):
     if deadline is None:
         deadline = time.monotonic() + 38
-    config = Config.parse({**settings, "data_dir": "."}, Path("."))
+    config = Config.parse({**settings, "data_dir": "."}, Path("."), cloud=True)
     config.require_invoice()
     runtime = Runtime(store, config, api, provider, login, release, clock, deadline)
     operation = event.get("operation")

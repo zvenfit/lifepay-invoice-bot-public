@@ -4,6 +4,15 @@ from typing import Optional
 
 
 @dataclass(frozen=True)
+class Club:
+    owner: int
+
+    def __post_init__(self):
+        if type(self.owner) is not int or not 0 < self.owner < 2**52:
+            raise ValueError("Укажите Telegram ID владельца")
+
+
+@dataclass(frozen=True)
 class Staff:
     trainer: int
     owner: int

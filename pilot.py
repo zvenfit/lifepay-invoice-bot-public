@@ -11,13 +11,13 @@ import signal
 import sqlite3
 import sys
 from threading import Event, Thread
-from typing import Optional
+from typing import Optional, Union
 from uuid import uuid4
 
 from billing import AMOUNTS, ApprovedIssue, Billing, InvoiceSettings
 from chat import Chat
 from database import DATABASES, connection, readonly, verify_runtime_pair
-from staff import Staff, validate_staff_ids
+from staff import Club, Staff, validate_staff_ids
 
 
 BILL_STATUS_ERROR = ".billing-status-error"
@@ -25,7 +25,7 @@ BILL_STATUS_ERROR = ".billing-status-error"
 
 @dataclass(frozen=True)
 class Config:
-    staff: Optional[Staff]
+    staff: Optional[Union[Club, Staff]]
     data_dir: Path
     ttl: int
     transaction_history: bool = False
@@ -43,12 +43,17 @@ class Config:
         return cls.parse(raw, Path(filename).resolve().parent, allow_unassigned=allow_unassigned)
 
     @classmethod
-    def parse(cls, raw, base_directory, *, allow_unassigned=False):
+    def parse(cls, raw, base_directory, *, allow_unassigned=False, cloud=False):
         required = {"trainer_id", "owner_id", "manager_id", "data_dir"}
         labels = {"trainer_name", "trainer_report_name"}
         allowed = required | labels | {"admin_id", "ttl_minutes", "transaction_history",
                                        "issuance_paused", "approved_issue", "invoice"}
+        if cloud:
+            required = {"owner_id", "data_dir"}
+            allowed = required | {"ttl_minutes", "transaction_history", "issuance_paused", "approved_issue", "invoice"}
         if not isinstance(raw, dict) or not required <= raw.keys() <= allowed:
+            if cloud:
+                raise ValueError("Проверьте поля облачной конфигурации. Из ролей укажите только owner_id")
             raise ValueError("Проверьте поля JSON по образцу pilot.example.json")
         if not isinstance(raw["data_dir"], str) or not raw["data_dir"].strip():
             raise ValueError("Задайте каталог данных")
@@ -58,14 +63,17 @@ class Config:
         ttl = raw.get("ttl_minutes", 60)
         if type(ttl) is not int or not 5 <= ttl <= 4320:
             raise ValueError("Срок ссылки должен быть от 5 до 4320 минут")
-        admin_id = raw.get("admin_id")
-        roles = (raw["trainer_id"], raw["owner_id"], raw["manager_id"])
-        if allow_unassigned and None in roles:
-            validate_staff_ids(*roles, admin_id, allow_missing=True)
-            staff = None
+        if cloud:
+            staff = Club(raw["owner_id"])
         else:
-            staff = Staff(*roles, admin=raw["owner_id"] if admin_id is None else admin_id,
-                          **{key: raw[key] for key in labels if key in raw})
+            admin_id = raw.get("admin_id")
+            roles = (raw["trainer_id"], raw["owner_id"], raw["manager_id"])
+            if allow_unassigned and None in roles:
+                validate_staff_ids(*roles, admin_id, allow_missing=True)
+                staff = None
+            else:
+                staff = Staff(*roles, admin=raw["owner_id"] if admin_id is None else admin_id,
+                              **{key: raw[key] for key in labels if key in raw})
         history = raw.get("transaction_history", False)
         paused = raw.get("issuance_paused", False)
         if type(history) is not bool or type(paused) is not bool:

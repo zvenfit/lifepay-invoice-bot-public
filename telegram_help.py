@@ -1,6 +1,6 @@
 """Telegram help pages. Return buttons only open existing screens."""
 from billing import Denied, ORDER_MARKS, REPORT_MARKS
-from chat import ACCESS_HINT, HELP, REPORT_GUIDE, TOTAL_GUIDE, AccessRequired, button, screen, status_guide
+from chat import ACCESS_HINT, HELP, REPORT_GUIDE, AccessRequired, button, screen, status_guide
 
 CONFIRM = ("Проверьте сумму, назначение и пометку. «Получить ссылку» создаёт счёт в LIFE PAY. "
            "Нажмите один раз. Если ответа нет, проверьте этот же счёт.")
@@ -17,6 +17,17 @@ UNCERTAIN = ("Не выставляйте счёт повторно и не пр
 ACCESS = ("Откройте «Кто может выставлять ссылки». «Отключить» означает, что право уже есть. "
           "«Разрешить» выдаёт право. Для другого сотрудника сначала проверьте его Telegram ID.\n"
           "Отзыв доступа не отменяет созданные ссылки и не удаляет историю.")
+EMPLOYEE_ACCESS = ("В «Сотрудниках» выберите роль. Менеджер выставляет счета и отменяет свои неоплаченные счета. "
+                   "Управляющий видит все счета и отчёт, обновляет статусы и сверяет чеки. "
+                   "У каждой роли свой аккаунт. Владелец также может отменять неоплаченные счета и менять состав команды.\n\n"
+                   "Попросите сотрудника отправить /start боту в личном чате и передать вам ID. "
+                   "Введите ID, сверьте имя и цифры, затем подтвердите назначение. "
+                   "При замене прежний сотрудник сразу потеряет доступ. "
+                   "Отзыв доступа сохраняет счета, выданные ссылки и историю оплат. "
+                   "«Обновить» показывает текущие назначения.")
+STAFF_ID_HELP = ("Попросите сотрудника отправить /start в личном чате с ботом и скопировать Telegram ID. "
+                 "Введите ID в течение двух дней. Сверьте имя и цифры. "
+                 "Доступ изменится только после подтверждения.")
 MISSING = ("Проверьте месяц оплаты и автора ссылки. Если итог неполный, попросите сверяющего "
            "проверить статус и дату оплаты в LIFE PAY. Затем обновите отчёт.")
 FIELD_HELP = {
@@ -55,11 +66,11 @@ def directory(bot, actor, topic):
                                "и нажмите «Отменить счёт».\n" + CANCEL)
     if reports:
         pages["monthly"] = ("Как работает отчёт", REPORT_GUIDE)
-        pages["total"] = ("Как считается сумма", TOTAL_GUIDE)
+        pages["total"] = ("Как считается сумма", bot.chat.total_guide())
         pages["missing"] = ("Почему оплаты нет в отчёте", MISSING)
     if actor == staff.owner:
-        pages["access"] = ("Как изменить доступ", ACCESS)
-    if actor == staff.admin:
+        pages["access"] = ("Как изменить доступ", EMPLOYEE_ACCESS if hasattr(staff, "roles") else ACCESS)
+    if bot.chat.can_reconcile(actor):
         pages["receipt"] = ("Как сверить чек", "Откройте оплаченный счёт в разделе «Все счета». " + RECEIPT)
     marks = ORDER_MARKS if issuer or all_orders else REPORT_MARKS
     pages["marks"] = ("Что означают значки", status_guide(marks))
@@ -126,6 +137,10 @@ def help_screen(bot, actor, params):
     if topic == "permissions":
         if actor != bot.chat.b.staff.owner:
             raise Denied("Доступом управляет владелец")
+        if hasattr(bot.chat.b.staff, "roles"):
+            back = (button("К роли", "staff_role", {"role": params["role"]}) if "role" in params
+                    else button("К сотрудникам", "employees"))
+            return screen("Сотрудники", [EMPLOYEE_ACCESS], [back])
         return screen("Кто может выставлять ссылки", [ACCESS],
                       [button("К доступам", "issuer_access", {"page": params["page"]})])
     if topic == "amount":

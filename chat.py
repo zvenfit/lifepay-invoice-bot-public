@@ -81,6 +81,18 @@ class Chat:
             return self.b.can_view_all(actor)
         return actor == self.b.staff.admin
 
+    def can_reconcile(self, actor):
+        if hasattr(self.b, "can_reconcile"):
+            return self.b.can_reconcile(actor)
+        return actor == self.b.staff.admin
+
+    def total_guide(self):
+        if hasattr(self.b.staff, "roles"):
+            return ("Учитываются подтверждённые оплаты по ссылкам нынешнего и прежних Менеджеров. "
+                    "Каждый платёж входит один раз в месяц оплаты по Москве. "
+                    "Смена сотрудника не меняет итог.")
+        return TOTAL_GUIDE
+
     def role_names(self):
         roles = {}
         for user_id, name in ((self.b.staff.trainer, self.b.staff.trainer_name), (self.b.staff.admin, "Администратор"),
@@ -104,7 +116,7 @@ class Chat:
             raise ValueError("Некорректная команда")
         issuer = self.b.issuer_status(actor)
         staff = self.b.staff
-        separate_role = actor in (staff.owner, staff.manager, staff.admin) or (self.b.browser_demo and actor == SIM)
+        separate_role = (actor in (staff.owner, staff.manager) or self.can_reconcile(actor)) or (self.b.browser_demo and actor == SIM)
         if not issuer and not separate_role:
             if self.b.browser_demo and action == "home" and (actor in self.role_names() or issuer is False):
                 return access_request(actor)
@@ -113,6 +125,8 @@ class Chat:
             return self.home(actor)
         if action in ("issuer_access", "set_issuer"):
             require(actor, self.b.staff.owner)
+            if hasattr(staff, "roles"):
+                raise Denied("Откройте «Сотрудники»")
             if action == "set_issuer":
                 user_id = p.get("user_id")
                 if isinstance(user_id, str) and user_id.strip().isascii() and user_id.strip().isdecimal():
@@ -129,7 +143,7 @@ class Chat:
             if month is None:
                 month = datetime.fromtimestamp(self.b.clock(), MOSCOW).strftime("%Y-%m")
             if p.get("legend") is True:
-                return screen("Помощь · Отчёт за месяц", [REPORT_GUIDE, "", TOTAL_GUIDE, "", status_guide(REPORT_MARKS)],
+                return screen("Помощь · Отчёт за месяц", [REPORT_GUIDE, "", self.total_guide(), "", status_guide(REPORT_MARKS)],
                               [button("К отчёту", "report", {"month": month, "page": p.get("page", 0)})])
             with measure("report"):
                 result = self.b.monthly_report(month, p.get("page", 0))
@@ -175,7 +189,8 @@ class Chat:
             if not self.b.browser_demo and action in ("attach", "release", "mock_email"):
                 raise Denied("Действие имитатора недоступно")
             if action in ("manual_receipt","attach","release","mock_email","reconcile_payment","simulate_paid"):
-                require(actor, self.b.staff.admin)
+                if not self.can_reconcile(actor):
+                    raise Denied("Нет доступа к сверке")
             elif action in ("open", "cancel_bill"):
                 if not self.can_view_all(actor) and not issuer:
                     raise Denied("Нет доступа к счетам")
@@ -187,7 +202,8 @@ class Chat:
             order, attempts = self.b.details(actor, order_id)
             paid_attempt_id = p.get("paid_attempt_id") if action in ("open", "reconcile_payment") else None
             if paid_attempt_id is not None:
-                require(actor, self.b.staff.admin)
+                if not self.can_reconcile(actor):
+                    raise Denied("Нет доступа к сверке")
                 paid_attempt_id = need_id(paid_attempt_id)
             if action in ("price","text","confirm","choices","copy") and order["trainer"] != actor:
                 raise Denied("Доступ к этому заказу закрыт")
@@ -298,10 +314,13 @@ class Chat:
         if actor in (self.b.staff.owner, self.b.staff.manager):
             options.append(button(REPORT_LABEL, "report"))
         if actor == self.b.staff.owner:
-            options.append(button("Кто может выставлять ссылки", "issuer_access"))
+            if hasattr(self.b.staff, "roles"):
+                options.append(button("Сотрудники", "employees"))
+            else:
+                options.append(button("Кто может выставлять ссылки", "issuer_access"))
         if not options:
             return access_request(actor)
-        return screen("Счета за занятия", message, options, trainer_home=bool(issuer and actor != self.b.staff.admin))
+        return screen("Счета за занятия", message, options, trainer_home=bool(issuer and not self.can_reconcile(actor)))
 
     def sim_home(self):
         with connection(self.b.path) as db:
@@ -430,13 +449,14 @@ class Chat:
             lines.append(" · ".join(bill_dates(a)))
             if a["number"] and self.can_view_all(actor):
                 lines.append("Номер LIFE PAY: "+a["number"])
-            if a["code"] is not None and actor == self.b.staff.admin:
+            if a["code"] is not None and self.can_reconcile(actor):
                 lines.append(f"Код статуса: {a['code']}")
             if now >= a["expires"] and state != "paid":
                 lines.append("Срок ссылки истёк. Проверьте результат оплаты.")
             if state=="paid" or a["receipt"]!="pending":
-                lines.append("Чек: "+RECEIPTS[a["receipt"]])
-            if a["url"] and actor == self.b.staff.admin:
+                lines.append("Чек сверен" if a["receipt"] == "manual_ok" and hasattr(self.b.staff, "roles")
+                             else "Чек: "+RECEIPTS[a["receipt"]])
+            if a["url"] and self.can_reconcile(actor):
                 lines.append("Ссылка: "+DELIVERY[a["delivery"]])
         if len(history)>1:
             for old in history:
@@ -448,7 +468,7 @@ class Chat:
         own_issuer = order["trainer"] == actor and self.b.issuer_status(actor)
         issuing = own_issuer and self.b.can_issue_order(actor, order)
         can_copy = bool(active_link and own_issuer and (not self.b.issuance_paused or issuing))
-        admin_link = active_link and actor == self.b.staff.admin and not self.b.issuance_paused
+        admin_link = active_link and not hasattr(self.b.staff, "roles") and self.can_reconcile(actor) and not self.b.issuance_paused
         confirmation = False
         if actor == order["trainer"]:
             if not a and issuing:
@@ -465,7 +485,7 @@ class Chat:
         can_refresh = actor == order["trainer"] and state != "paid"
         if a and hasattr(self.b, "can_refresh"):
             can_refresh = self.b.can_refresh(actor, order, a)
-        local_refresh = actor != order["trainer"] and self.can_view_all(actor) and (
+        local_refresh = not own_issuer and self.can_view_all(actor) and (
             not a or (not a["number"] and hasattr(self.b, "issue_in_progress")
                       and self.b.issue_in_progress(order, a)))
         if a and can_refresh:
@@ -474,7 +494,7 @@ class Chat:
             options.append(button("Обновить статус", "open", ref))
         if target:
             options.append(button(CANCEL_OFFER_LABEL, "open", dict(ref, cancel_target=target)))
-        if actor == self.b.staff.admin and a:
+        if self.can_reconcile(actor) and a:
             if self.b.rehearsal and admin_link:
                 options.append(button("Имитировать оплату", "simulate_paid", {**ref, "number": a["number"]}))
             if state == "paid":

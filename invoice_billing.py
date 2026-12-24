@@ -5,6 +5,7 @@ from datetime import datetime
 from billing import (Billing, Denied, ORDER_PAGE_SIZE, REPORT_PAGE_SIZE, format_report, month_bounds,
                      api_amount, issued_bill, matches_amount, valid_invoice_description, zoned_timestamp)
 from simulator import MOSCOW
+from employees import Employees
 from invoice_store import key
 from cloud_state import StateUnavailable
 
@@ -55,7 +56,8 @@ class RowBilling:
     can_issue_order = Billing.can_issue_order
 
     def __init__(self, unit, config, clock):
-        self.db, self.staff, self.clock = unit, config.staff, clock
+        self.db, self.clock = unit, clock
+        self.staff = Employees(unit, config.staff.owner, clock)
         self.approved_issue = config.approved_issue
         self.issuance_paused = config.issuance_paused
         self.prices = {f"rubles-{n}": n * 100 for n in config.invoice.prices_rubles}
@@ -63,8 +65,10 @@ class RowBilling:
         self.effect = None
 
     def issuer_status(self, actor):
-        row = self.db.get("access", "issuers", actor)
-        return bool(row["enabled"]) if row else None
+        return actor is not None and actor == self.staff.trainer
+
+    def can_reconcile(self, actor):
+        return actor is not None and actor in (self.staff.owner, self.staff.manager)
 
     def require_issuer(self, actor):
         if not self.issuer_status(actor):
@@ -81,22 +85,6 @@ class RowBilling:
             self.db.put(*record, {"terms": terms, "order_id": None})
         elif bound != {"terms": terms, "order_id": oid}:
             raise StateUnavailable("Не подтверждены условия или заказ согласования")
-
-    def issuer_snapshot(self):
-        rows = self.db.scan("access", "issuers")
-        return {int(i): bool(r["enabled"]) for i, r in rows}, sum(r["revision"] for _, r in rows)
-
-    def set_issuer(self, actor, user_id, enabled, expected_revision):
-        if actor != self.staff.owner:
-            raise Denied("Доступом управляет владелец")
-        if type(user_id) is not int or not 0 < user_id < 2**52 or type(enabled) is not bool:
-            raise ValueError("Проверьте Telegram ID")
-        if type(expected_revision) is not int or expected_revision != self.issuer_snapshot()[1]:
-            raise ValueError("Права изменились")
-        row = self.db.get("access", "issuers", user_id)
-        if not row or bool(row["enabled"]) != enabled:
-            self.db.put("access", "issuers", user_id,
-                        {"enabled": enabled, "revision": 1 if not row else row["revision"] + 1})
 
     def monthly_report(self, month, page=0):
         start, end = month_bounds(month)
@@ -129,7 +117,11 @@ class RowBilling:
                              [dict(a, attempts_in_list=counts[a["order_id"]]) for a in listed[window]], page, pages)
 
     def counter(self, name):
-        value = self.db.get("control", "counter", name)
+        return self.read_counter(self.db, name)
+
+    @staticmethod
+    def read_counter(db, name):
+        value = db.get("control", "counter", name)
         if type(value) is not int or not 0 <= value < 2**63 - 1:
             raise StateUnavailable("Не подтверждена последовательность номеров")
         return value
@@ -187,7 +179,7 @@ class RowBilling:
             self.save_order(dict(order, amount=self.prices[variant], note=note.strip()))
 
     def can_view_all(self, actor):
-        return actor in (self.staff.admin, self.staff.owner)
+        return self.can_reconcile(actor)
 
     def can_view_order(self, actor, order):
         return actor == order["trainer"] or self.can_view_all(actor)
@@ -230,9 +222,8 @@ class RowBilling:
         if old:
             if queue(old):
                 self.db.delete("schedule", queue(old), schedule_key(old))
-            if order["trainer"] == self.staff.trainer:
-                for bucket in periods(old):
-                    self.db.delete("reports", bucket, idx)
+            for bucket in periods(old):
+                self.db.delete("reports", bucket, idx)
         if a["number"]:
             other = self.db.get("refs", "number", a["number"])
             if other and other != [order["id"], a["id"]]:
@@ -241,7 +232,9 @@ class RowBilling:
         self.db.put("attempts", order["id"], idx, a)
         if queue(a):
             self.db.put("schedule", queue(a), schedule_key(a), [order["id"], a["id"]])
-        if order["trainer"] == self.staff.trainer and (a["number"] or a["active"] or a["state"] == "paid"):
+        # Membership is fixed at issue time. The old schema indexed only its primary issuer.
+        included = a.get("manager_issue", order["trainer"] == self.staff.control.get("legacy_trainer"))
+        if included and (a["number"] or a["active"] or a["state"] == "paid"):
             summary = {k: a[k] for k in ("order_id", "id", "number", "state", "code", "active", "created_at",
                                           "issued_at", "paid_at", "confirmed_at", "expires")}
             for bucket in periods(a):
@@ -263,13 +256,13 @@ class RowBilling:
         aid = self.allocate("attempt")
         if history and history[0]["id"] >= aid:
             raise StateUnavailable("Номер попытки уже занят")
-        a = dict(id=aid, order_id=oid, active=1, number=None, url=None, state="review", code=None,
+        a = dict(id=aid, order_id=oid, manager_issue=True, active=1, number=None, url=None, state="review", code=None,
                  paid_at=None, created_at=created, issued_at=None, confirmed_at=None, notice_paid_at=None,
                  next_poll=0, delay=0, expires=created + self.ttl * 60, receipt="pending", delivery="manual",
                  history_day=None, history_offset=None, contract_conflict=0, status_conflicts=0,
                  receipt_document=None, receipt_signature=None, approval_ref=order["approval_ref"])
         self.save_attempt(order, a)
-        self.effect = {"kind": "create", "order_id": oid, "attempt": aid,
+        self.effect = {"kind": "create", "grant": self.staff.grant(actor), "order_id": oid, "attempt": aid,
                        "payload": {"method": "sbp", "amount": api_amount(order["amount"]),
                                    "description": order["description"], "ttl": self.ttl, "send_sms": False}}
 
@@ -294,10 +287,9 @@ class RowBilling:
             return None
         revision = None
         if actor != self.staff.owner:
-            issuer = self.db.get("access", "issuers", actor)
-            if actor != order["trainer"] or not issuer or not issuer["enabled"]:
+            if actor != order["trainer"] or not self.issuer_status(actor):
                 return None
-            revision = issuer["revision"]
+            revision = self.staff.grant(actor)
         return dict(attempt=a["id"], number=a["number"], amount=order["amount"],
                     trainer=order["trainer"], revision=revision)
 
@@ -376,8 +368,8 @@ class RowBilling:
         self.save_attempt(self.db.get("orders", "id", oid), a)
 
     def manual_receipt(self, actor, oid, aid, previous, result):
-        if actor != self.staff.admin:
-            raise Denied("Сверка доступна администратору")
+        if not self.can_reconcile(actor):
+            raise Denied("Сверка доступна владельцу и Управляющему")
         order, history = self.details(actor, oid)
         a = next((a for a in history if a["id"] == aid and a["state"] == "paid"), None)
         if not a or a["receipt"] != previous or result not in ("manual_ok", "problem"):
@@ -385,8 +377,8 @@ class RowBilling:
         self.save_attempt(order, dict(a, receipt=result))
 
     def reconcile_payment(self, actor, number, amount, paid_at):
-        if actor != self.staff.admin:
-            raise Denied("Дату операции сверяет администратор")
+        if not self.can_reconcile(actor):
+            raise Denied("Дату операции сверяет владелец или Управляющий")
         ref = self.db.get("refs", "number", number)
         stamp = zoned_timestamp(paid_at)
         if not ref or stamp is None:
