@@ -59,6 +59,43 @@ class EmployeeTests(unittest.TestCase):
                      "generation": state["generation"]}, "b"*32)
         self.version = "b"*32
 
+    def test_employee_opens_current_role_from_original_access_button(self):
+        self.open_issuing()
+        for role, actor, allowed, denied in (
+                ("Менеджер", TRAINER, "Новый счёт", "Все счета"),
+                ("Управляющий", MANAGER, "Все счета", "Новый счёт")):
+            with self.subTest(role=role):
+                guest = self.send(actor)
+                self.assertIn("После назначения роли нажмите «Проверить доступ»", guest["text"])
+                self.access(role)
+                self.send(OWNER, "Назначить по Telegram ID")
+                self.send(OWNER, text=str(actor))
+                self.send(OWNER, "Подтвердить назначение")
+                self.assertIs(self.api.last(actor), guest)
+                menu = self.send(actor, "🔄 Проверить доступ")
+                self.assertIn(allowed, str(menu["reply_markup"]))
+                self.assertNotIn(denied, str(menu["reply_markup"]))
+                self.assertNotIn("Сотрудники", str(menu["reply_markup"]))
+                self.assertNotIn("Проверить доступ", str(menu))
+                self.assertNotIn("text", self.api.history[-1][1])  # No stale-button alert.
+        self.assertFalse(self.provider.creations)
+
+    def test_guest_can_recheck_until_owner_confirms_without_restarting(self):
+        self.nominate("Менеджер", TRAINER)
+        for _ in range(2):
+            guest = self.send(TRAINER, "🔄 Проверить доступ")
+            self.assertIn("Доступ пока не предоставлен.", guest["text"])
+            rows = guest["reply_markup"]["inline_keyboard"]
+            self.assertEqual([[b["text"] for b in row] for row in rows],
+                             [["Скопировать Telegram ID"], ["🔄 Проверить доступ"]])
+            self.assertEqual(rows[0][0]["copy_text"]["text"], str(TRAINER))
+        self.send(OWNER, "Подтвердить назначение")
+        menu = self.send(TRAINER, "🔄 Проверить доступ")
+        self.assertIn("Мои счета", str(menu))
+        self.assertIn("приостановлено", menu["text"])
+        self.assertNotIn("Новый счёт", str(menu))
+        self.assertFalse(self.provider.creations)
+
     def test_owner_assigns_only_registered_employee_after_confirmation(self):
         self.open_issuing()
         self.assertIn("Сотрудники", str(self.send(OWNER)))

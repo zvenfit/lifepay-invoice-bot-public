@@ -411,6 +411,11 @@ class TelegramBot:
                 result["text"].insert(0, "Выберите действие кнопкой.")
                 return result
             action, params = spec["action"], spec["params"]
+            if action == "check_access":
+                result = self.home(actor, show_id=True)
+                if result.get("copy_id"):
+                    result["text"][0] = "Доступ пока не предоставлен."
+                return result
             if action == "help" or params.get("legend"):
                 # Another message may still have a help button. Keep the active
                 # input, even when the tap came from an older menu.
@@ -671,6 +676,8 @@ class TelegramBot:
                 keyboard.append(rendered)
         if result.get("copy_id"):
             keyboard.append([{"text": "Скопировать Telegram ID", "copy_text": {"text": result["copy_id"]}}])
+            check = button("🔄 Проверить доступ", "check_access")
+            keyboard.append([self.render_button(db, actor, check, now, digest)])
         return {"chat_id": actor, "message_id": message_id, "text": text,
                 "reply_markup": {"inline_keyboard": keyboard}, "_gate": ["orders", {}] if result.get("trainer_home") else result.get("_gate"),
                 **({"_prompt": result["_prompt"]} if "_prompt" in result else {}),
@@ -680,6 +687,8 @@ class TelegramBot:
 
     def message_text(self, result):
         title = ("Учебный режим · " if self.chat.b.rehearsal else "") + result["title"]
+        if result.get("copy_id"):
+            return "\n\n".join([title, "\n".join(result["text"]), "После назначения роли нажмите «Проверить доступ»."])
         if "report" in result:
             header = "\n".join(result["text"][:2])
             return "\n\n".join([title, header, *result["text"][2:]])[:3900]
