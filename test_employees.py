@@ -1,0 +1,296 @@
+"""Private Telegram conversations on a disposable rows store."""
+import time
+import unittest
+from unittest.mock import patch
+
+import test_cloud as old
+from cloud_state import StateBusy, StateUnavailable
+from employees import CONTROL
+from invoice_billing import periods, sequence
+from test_rows import MemoryRows
+from test_telegram import OWNER, TRAINER, MANAGER, OTHER
+from invoice_runtime import run_event
+
+
+class EmployeeTests(unittest.TestCase):
+    make_store = staticmethod(MemoryRows)
+
+    def setUp(self):
+        old.CloudTest.setUp(self)
+        self.now = int(time.time())
+        self.settings.pop("trainer_id")
+        self.settings.pop("manager_id")
+        self.store = self.make_store()
+        self.version = "a" * 32
+        self.invoke({"operation": "initialize"})
+
+    def invoke(self, event, version=None):
+        return run_event(event, self.store, self.settings.copy(), self.api, self.provider, self.login,
+                         version or self.version, clock=lambda: self.now)
+
+    def event(self, actor, label=None, text="/start", name="Ирина"):
+        event = old.CloudTest.telegram(self, actor, text=text, label=label)
+        (event.get("callback_query") or event["message"])["from"]["first_name"] = name
+        return event
+
+    def send(self, actor, label=None, **options):
+        self.invoke(self.event(actor, label, **options))
+        return self.api.last(actor)
+
+    def access(self, role):
+        self.send(OWNER)
+        self.send(OWNER, "Сотрудники")
+        return self.send(OWNER, role)
+
+    def nominate(self, role, user, name="Ирина"):
+        self.send(user, name=name)
+        section = self.access(role)
+        self.send(OWNER, "Заменить сотрудника" if "Отозвать доступ" in str(section) else "Назначить по Telegram ID")
+        return self.send(OWNER, text=str(user))
+
+    def assign(self, role, user, name="Ирина"):
+        self.nominate(role, user, name)
+        return self.send(OWNER, "Подтвердить назначение")
+
+    def open_issuing(self):
+        self.settings["issuance_paused"] = False
+        state = self.invoke({"operation": "health"}, "b"*32)
+        self.invoke({"operation": "activate", "previous": state["active"],
+                     "generation": state["generation"]}, "b"*32)
+        self.version = "b"*32
+
+    def test_owner_assigns_only_registered_employee_after_confirmation(self):
+        self.open_issuing()
+        self.assertIn("Сотрудники", str(self.send(OWNER)))
+        self.assertNotIn("Новый счёт", str(self.api.last(OWNER)))
+        self.assertIn("не назначен", self.access("Менеджер")["text"])
+        self.send(OWNER, "Назначить по Telegram ID")
+        self.assertIn("/start", self.send(OWNER, text=str(TRAINER))["text"])
+        self.assertIn(str(TRAINER), self.send(TRAINER)["text"])
+        preview = self.send(OWNER, text=str(TRAINER))
+        self.assertIn("Ирина", preview["text"])
+        self.assertIn(str(TRAINER), preview["text"])
+        self.assertIn("Доступ выдаёт", self.send(TRAINER)["text"])
+        self.send(OWNER, "Подтвердить назначение")
+        self.assertIn("Новый счёт", str(self.send(TRAINER)))
+        self.assertIn("Мои счета", str(self.api.last(TRAINER)))
+        self.assertNotIn("Все счета", str(self.api.last(TRAINER)))
+        self.assertNotIn("Сотрудники", str(self.api.last(TRAINER)))
+        self.assertFalse(self.provider.creations)
+
+    def test_replace_revoke_and_supervisor(self):
+        self.open_issuing()
+        self.assign("Менеджер", TRAINER)
+        self.assign("Управляющий", MANAGER, "Тимур")
+        self.send(TRAINER)
+        self.send(TRAINER, "Новый счёт")
+        self.send(TRAINER, "875 ₽")
+        self.send(TRAINER, "Без пометки")
+        old_confirm = self.event(TRAINER, "Получить ссылку")
+        self.nominate("Менеджер", OTHER, "Кира")
+        old_assignment = self.event(OWNER, "Подтвердить назначение")
+        self.send(OWNER, "‹ Назад")
+        self.invoke(old_assignment)
+        self.assertIn("Доступ выдаёт", self.send(OTHER)["text"])
+        self.assign("Менеджер", OTHER, "Кира")
+        self.assertIn("Доступ выдаёт", self.send(TRAINER)["text"])
+        self.assertIn("Новый счёт", str(self.send(OTHER)))
+        self.assertNotIn("Счёт №1", str(self.api.last(OTHER)))
+        self.assertIn("Все счета", str(self.send(MANAGER)))
+        self.assertNotIn("Новый счёт", str(self.api.last(MANAGER)))
+        self.assertIn("Счёт №1", str(self.send(MANAGER, "Все счета")))
+        self.assign("Менеджер", TRAINER)
+        self.invoke(old_confirm)
+        self.assertFalse(self.provider.creations)
+        self.access("Управляющий")
+        self.send(OWNER, "Отозвать доступ")
+        self.send(OWNER, "Подтвердить отзыв")
+        self.assertIn("Доступ выдаёт", self.send(MANAGER)["text"])
+
+    def issue(self, user):
+        self.send(user)
+        for label in ("Новый счёт", "875 ₽", "Без пометки", "Получить ссылку"):
+            self.send(user, label)
+
+    def test_late_payment_after_replacement_counts_once_for_both_roles(self):
+        self.open_issuing()
+        self.assign("Менеджер", TRAINER)
+        self.assign("Управляющий", MANAGER)
+        self.issue(TRAINER)
+        self.assign("Менеджер", OTHER, "Кира")
+        self.issue(OTHER)
+        self.provider.paid.update(("1", "2"))
+        self.now += 60
+        self.invoke({"messages": [{}]})
+        self.invoke({"messages": [{}]})
+        for actor in (OWNER, MANAGER):
+            self.send(actor)
+            self.assertIn("1 750 ₽", self.send(actor, "Отчёт за месяц")["text"])
+            self.send(actor)
+            listing = self.send(actor, "Все счета")
+            first = next(b["text"] for r in listing["reply_markup"]["inline_keyboard"]
+                         for b in r if "Счёт №1" in b["text"])
+            self.assertIn("Чек сверен", str(self.send(actor, first)))
+        self.assertIn("Чек сверен", self.send(MANAGER, "Чек сверен")["text"])
+        self.assertEqual(len(self.provider.creations), 2)
+
+    def transaction(self, fn):
+        return self.store.transact(fn, time.monotonic() + 10)
+
+    def test_owner_binding_and_roster_fail_closed(self):
+        for invalid in ({"owner_id": None}, {"owner_id": True}, {"owner_id": str(OWNER)},
+                        {"trainer_id": TRAINER}, {"manager_id": MANAGER}, {"admin_id": OWNER},
+                        {"trainer_report_name": "employee"}):
+            with self.subTest(invalid=invalid), patch.dict(self.settings, invalid), self.assertRaises(ValueError):
+                self.invoke({"operation": "health"})
+        with patch.dict(self.settings, owner_id=OTHER), self.assertRaises(StateUnavailable):
+            self.invoke({"operation": "health"})
+        self.assign("Менеджер", TRAINER)
+        data = self.transaction(lambda db: db.get(*CONTROL))
+        data["employees"]["supervisor"] = data["employees"]["issuer"]
+        self.transaction(lambda db: db.put(*CONTROL, data))
+        with self.assertRaises(StateUnavailable):
+            self.send(TRAINER)
+
+    def test_conflicts_private_start_and_confirmation_bound_to_employee(self):
+        self.assign("Менеджер", TRAINER)
+        self.access("Управляющий")
+        self.send(OWNER, "Назначить по Telegram ID")
+        for value in (str(OWNER), str(TRAINER)):
+            self.assertIn("уже есть роль", self.send(OWNER, text=value)["text"])
+        self.assertIn("только цифры", self.send(OWNER, text="@club")["text"])
+        self.send(OTHER, text="Это не команда")
+        self.assertIn("/start", self.send(OWNER, text=str(OTHER))["text"])
+        self.send(OTHER, name="Аня\n\u202eТест")
+        preview = self.send(OWNER, text=str(OTHER))
+        self.assertIn("Аня Тест", preview["text"])
+        self.send(OTHER, name="Новое имя")
+        self.send(OWNER, "Подтвердить назначение")
+        self.assertIn("Доступ выдаёт", self.send(OTHER)["text"])
+        self.send(OWNER)
+        self.send(OWNER, "Сотрудники")
+        self.assertIn(str(TRAINER), self.send(OWNER, "🔄 Обновить")["text"])
+        self.assertNotIn(str(OTHER), str(self.api.last(OWNER)))
+        self.now += 2 * 86400
+        self.access("Управляющий")
+        self.send(OWNER, "Назначить по Telegram ID")
+        self.assertIn("/start", self.send(OWNER, text=str(OTHER))["text"])
+        self.assertNotIn("Подтвердить", str(self.api.last(OWNER)))
+
+    def test_superseded_replacement_and_revoke_cannot_apply(self):
+        self.assign("Менеджер", TRAINER)
+        self.access("Менеджер")
+        self.send(OWNER, "Отозвать доступ")
+        old = self.event(OWNER, "Подтвердить отзыв")
+        self.assertIn("Сотрудники", self.send(OWNER, "❓ Помощь")["text"])
+        self.assertIn(str(TRAINER), self.send(OWNER, "К роли")["text"])
+        self.nominate("Менеджер", OTHER)
+        new = self.event(OWNER, "Подтвердить назначение")
+        self.invoke(old)
+        self.assertIn("Мои счета", str(self.send(TRAINER)))
+        self.invoke(new)
+        self.invoke(new)
+        self.assertIn("Мои счета", str(self.send(OTHER)))
+        self.assertIn("Доступ выдаёт", str(self.send(TRAINER)))
+        data = self.transaction(lambda db: db.get(*CONTROL))
+        self.assertEqual(data["employees"]["issuer"]["revision"], 2)
+
+    def test_owner_only_controls_and_form_expiry(self):
+        self.assign("Управляющий", MANAGER)
+        self.nominate("Менеджер", TRAINER)
+        confirm = self.event(OWNER, "Подтвердить назначение")
+        for actor in (MANAGER, TRAINER):
+            event = self.event(actor, text="test")
+            event.pop("message")
+            event["callback_query"] = dict(confirm["callback_query"], id=str(event["update_id"]),
+                                           message={"chat": {"type": "private", "id": actor}, "message_id": 17},
+                                           **{"from": {"is_bot": False, "id": actor}})
+            self.invoke(event)
+        self.now += 1801
+        self.invoke(confirm)
+        self.assertIn("Доступ выдаёт", self.send(TRAINER)["text"])
+        self.assertNotIn("Сотрудники", str(self.send(MANAGER)))
+
+    def test_paused_upgrade_preserves_orders_but_drops_access_and_old_actions(self):
+        self.open_issuing()
+        self.assign("Менеджер", TRAINER)
+        self.issue(TRAINER)
+        self.assign("Менеджер", OTHER)
+        self.issue(OTHER)
+        old = self.event(OTHER, "Отменить счёт")
+
+        def legacy(db):
+            data = db.get(*CONTROL)
+            data["schema"] = 1
+            data["binding"][1] = TRAINER
+            del data["employees"]
+            db.put(*CONTROL, data)
+            for actor in (TRAINER, OTHER):
+                db.put("access", "issuers", actor, {"enabled": True, "revision": 0})
+            for number in (1, 2):
+                key = ("attempts", number, sequence(number))
+                attempt = db.get(*key)
+                del attempt["manager_issue"]
+                db.put(*key, attempt)
+                if number == 2:
+                    for bucket in periods(attempt):
+                        db.delete("reports", bucket, sequence(number))
+            token = old["callback_query"]["data"]
+            button = db.get("buttons", OTHER, token)
+            del button["grant"]
+            db.put("buttons", OTHER, token, button)
+            return data
+
+        before = self.transaction(legacy)
+        version = "c" * 32
+        with self.assertRaises(StateUnavailable):
+            self.invoke({"operation": "health"}, version)
+        self.settings["issuance_paused"] = True
+        with patch.object(self, "login", "other"), self.assertRaises(StateUnavailable):
+            self.invoke({"operation": "health"}, version)
+        health = self.invoke({"operation": "health"}, version)
+        self.assertEqual(self.transaction(lambda db: db.get(*CONTROL)), before)
+        activation = {"operation": "activate", "previous": health["active"], "generation": health["generation"]}
+        with self.assertRaises(StateUnavailable):
+            self.invoke(dict(activation, generation="stale"), version)
+        self.transaction(lambda db: db.put("control", "chat", OTHER, {"until": self.now + 10}))
+        with self.assertRaises(StateBusy):
+            self.invoke(activation, version)
+        self.now += 60
+        self.invoke(activation, version)
+        self.version = version
+        for actor in (TRAINER, OTHER, MANAGER):
+            self.assertIn("Доступ выдаёт", self.send(actor)["text"])
+        self.assign("Менеджер", OTHER)
+        self.invoke(activation)
+        self.invoke(old)
+        self.assertNotIn("Подтвердить отмену", str(self.api.last(OTHER)))
+        self.assertIn("Мои счета", str(self.send(OTHER)))
+        self.provider.paid.update(("1", "2"))
+        self.invoke({"messages": [{}]})
+        self.send(OWNER)
+        self.assertIn("Счетов: 2", self.send(OWNER, "Все счета")["text"])
+        self.send(OWNER)
+        report = self.send(OWNER, "Отчёт за месяц")["text"]
+        self.assertIn("875 ₽", report)
+        self.assertNotIn("1 750 ₽", report)
+        self.assertIn("Счетов в списке: 1", report)
+        self.assertEqual(len(self.provider.creations), 2)
+
+    def test_undelivered_assignment_does_not_cover_new_confirmation(self):
+        from telegram_transport import TelegramNotSent
+        self.send(TRAINER)
+        self.access("Менеджер")
+        self.send(OWNER, "Назначить по Telegram ID")
+        first = self.event(OWNER, text=str(TRAINER))
+        self.api.failure = TelegramNotSent()
+        with self.assertRaises(TelegramNotSent):
+            self.invoke(first)
+        self.nominate("Менеджер", OTHER, "Андрей")
+        count = len(self.api.history)
+        self.invoke(first)
+        self.assertEqual(len(self.api.history), count)
+        self.assertIn(str(OTHER), self.api.last(OWNER)["text"])
+        self.send(OWNER, "Подтвердить назначение")
+        self.assertIn("Мои счета", str(self.send(OTHER)))
+        self.assertIn("Доступ выдаёт", self.send(TRAINER)["text"])

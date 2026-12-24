@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cloud_state import YdbState, query_session_pool
 from invoice_store import Rows
 from test_rows import RowTests
+from test_employees import EmployeeTests
 
 
 def check(pool):
@@ -21,7 +22,11 @@ def check(pool):
         def make_store():
             return Rows(state, "test_" + secrets.token_hex(6) + "_")
 
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(LocalYdbTests)
+    class LocalEmployeeTests(EmployeeTests):
+        make_store = staticmethod(LocalYdbTests.make_store)
+
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
+                               for case in (LocalYdbTests, LocalEmployeeTests))
     if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
         raise SystemExit(1)
 

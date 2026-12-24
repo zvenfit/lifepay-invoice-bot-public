@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from cloud_state import MAX_ARCHIVE, StateBusy, StateUnavailable, restore_pair
-from database import DATABASES, connection, initialize, readonly
+from database import DATABASES, connection, initialize, readonly, runtime_identity
 from invoice_billing import RowBilling
 from invoice_store import UnitOfWork
 from ops import verify_databases
@@ -28,21 +28,22 @@ def decode(encoded):
 def converted(runtime, data):
     # Stage into an empty namespace. No YDB round trips per imported entity.
     target = UnitOfWork(lambda keys: {}, lambda *args: ())
-    billing = RowBilling(target, runtime.config, runtime.clock)
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         restore_pair(root, data)
         verify_databases(root, "pilot")
         bills, telegram = (root / name for name in DATABASES)
-        verify_existing_pair(bills, telegram, "pilot", billing.staff.trainer, runtime.login, runtime.api.bot_id)
+        with readonly(bills) as source:
+            identity = runtime_identity(source)
+            if not identity or identity[1] == runtime.config.staff.owner:
+                raise StateUnavailable("Не подтверждена привязка архива")
+            initial = identity[1]
+        target.put("control", "runtime", "", dict(runtime.initial_control(), legacy_trainer=initial))
+        billing = RowBilling(target, runtime.config, runtime.clock)
+        verify_existing_pair(bills, telegram, "pilot", initial, runtime.login, runtime.api.bot_id)
         # Upgrade earlier supported layouts only on the private, verified temporary copy.
-        initialize(bills, billing.staff.trainer, mode="pilot", description=billing.description)
+        initialize(bills, initial, mode="pilot", description=billing.description)
         with connection(bills) as source, readonly(telegram) as updates:
-            for row in source.execute("SELECT user_id,enabled,revision FROM issuers"):
-                target.put("access", "issuers", row["user_id"],
-                           {"enabled": bool(row["enabled"]), "revision": row["revision"]})
-            if billing.issuer_status(billing.staff.trainer) is None:
-                raise StateUnavailable("Утрачена запись прав")
             for ref, actor, amount, deadline in source.execute(
                     "SELECT reference,issuer_id,amount,deadline FROM issue_approvals"):
                 target.put("approvals", "ref", ref, {"terms": [actor, amount, deadline], "order_id": None})
@@ -105,5 +106,5 @@ def migrate(runtime, db, operation, event, control_key):
     if operation == "prepare":
         return
     db.changes.update(records)
-    db.put(*control_key, dict(runtime.initial_control(), rollback=operation == "migrate"))
+    db.put(*control_key, dict(db.get(*control_key), rollback=operation == "migrate"))
     db.legacy = fence(data)
