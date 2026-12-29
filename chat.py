@@ -86,11 +86,24 @@ class Chat:
             return self.b.can_reconcile(actor)
         return actor == self.b.staff.admin
 
-    def total_guide(self):
+    def can_report(self, actor):
+        return actor in (self.b.staff.owner, self.b.staff.manager) or (
+            hasattr(self.b.staff, "roles") and self.b.issuer_status(actor))
+
+    def report_guide(self, actor):
+        if not hasattr(self.b.staff, "roles"):
+            return REPORT_GUIDE
+        access = ("Общий отчёт показывает сумму и число оплат. Нажмите «По менеджерам», затем имя, "
+                  "чтобы увидеть счета сотрудника. «Все менеджеры» вернёт общий итог."
+                  if self.can_reconcile(actor) else "Вы видите только свои счета, сумму и число оплат.")
+        return access + "\n" + REPORT_GUIDE
+
+    def total_guide(self, actor):
         if hasattr(self.b.staff, "roles"):
-            return ("Учитываются подтверждённые оплаты по ссылкам нынешнего и прежних Менеджеров. "
-                    "Каждый платёж входит один раз в месяц оплаты по Москве. "
-                    "Смена сотрудника не меняет итог.")
+            scope = ("В общий итог входят подтверждённые оплаты по ссылкам действующих и прежних Менеджеров. "
+                     "При замене сотрудника оплата остаётся у автора счёта."
+                     if self.can_reconcile(actor) else "Учитываются подтверждённые оплаты только по вашим ссылкам.")
+            return scope + " Каждый платёж входит один раз в месяц оплаты по Москве."
         return TOTAL_GUIDE
 
     def role_names(self):
@@ -134,27 +147,39 @@ class Chat:
                 self.b.set_issuer(actor, user_id, p.get("enabled"), p.get("revision"))
             return self.issuer_access()
         order_picker = action in ("pick_month", "pick_year") and p.get("scope") == "orders"
+        if action in ("report", "pick_month", "pick_year") and not order_picker:
+            if not self.can_report(actor) or (("issuer_id" in p or "manager_page" in p)
+                    and not (hasattr(staff, "roles") and self.can_reconcile(actor))):
+                raise Denied()
         if action in ("pick_month", "pick_year") and not order_picker:
-            require(actor, self.b.staff.owner, self.b.staff.manager)
             return self.period_picker(action, p)
         if action == "report":
-            require(actor, self.b.staff.owner, self.b.staff.manager)
             month = p.get("month")
             if month is None:
                 month = datetime.fromtimestamp(self.b.clock(), MOSCOW).strftime("%Y-%m")
-            if p.get("legend") is True:
-                return screen("Помощь · Отчёт за месяц", [REPORT_GUIDE, "", self.total_guide(), "", status_guide(REPORT_MARKS)],
-                              [button("К отчёту", "report", {"month": month, "page": p.get("page", 0)})])
-            with measure("report"):
-                result = self.b.monthly_report(month, p.get("page", 0))
-            page, pages = result["page"], result["pages"]
             filters = {"month": month}
+            if "issuer_id" in p:
+                filters["issuer_id"] = p["issuer_id"]
+            if "manager_page" in p:
+                return self.manager_breakdown(actor, month, p["manager_page"])
+            if p.get("legend") is True:
+                return screen("Помощь · Отчёт за месяц", [self.report_guide(actor), "", self.total_guide(actor),
+                                                         "", status_guide(REPORT_MARKS)],
+                              [button("К отчёту", "report", {**filters, "page": p.get("page", 0)})])
+            with measure("report"):
+                scope = {"actor": actor, "issuer_id": p.get("issuer_id")} if hasattr(staff, "roles") else {}
+                result = self.b.monthly_report(month, p.get("page", 0), **scope)
+            page, pages = result["page"], result["pages"]
             controls = []
             marks = dict(REPORT_MARKS.values())
             if page > 0:
                 controls.append(button(f"‹ Стр. {page}", "report", {**filters, "page":page-1}))
             if page+1 < pages:
                 controls.append(button(f"Стр. {page+2} ›", "report", {**filters, "page":page+1}))
+            if hasattr(staff, "roles") and self.can_reconcile(actor):
+                controls.append(button("По менеджерам", "report", {"month": month, "manager_page": 0}))
+                if "issuer_id" in filters:
+                    controls.append(button("Все менеджеры", "report", {"month": month}))
             controls.extend([button("Обновить", "report", {**filters, "page":page}),
                              button("Выбрать другой месяц", "pick_month", {**filters, "page": page})])
             controls.append(button(HELP, "report", {**filters, "page":page, "legend":True}))
@@ -311,7 +336,7 @@ class Chat:
             elif not self.b.issuance_paused:
                 message.append("Выберите сумму в новом счёте, чтобы получить первую ссылку на оплату.")
             options.append(button("Мои счета", "orders"))
-        if actor in (self.b.staff.owner, self.b.staff.manager):
+        if self.can_report(actor):
             options.append(button(REPORT_LABEL, "report"))
         if actor == self.b.staff.owner:
             if hasattr(self.b.staff, "roles"):
@@ -343,6 +368,23 @@ class Chat:
         return screen("Новый счёт",[x for x in (message,order["description"],"Выберите сумму.") if x],
                       options,order={"id":order_id})
 
+    def manager_breakdown(self, actor, month, page):
+        page, pages, groups = self.b.manager_totals(actor, month, page)
+        year, m = map(int, month.split("-"))
+        lines, controls = [], []
+        for group in groups:
+            label = group["label"]
+            suffix = " · итог неполный" if group["partial"] else ""
+            lines.append(f"{label}\nОплат — {group['paid']} · {rubles(group['amount'])}{suffix}")
+            controls.append(button(label, "report", {"month": month, "issuer_id": group["id"]}))
+        if not groups:
+            lines.append("За месяц нет счетов и назначенных менеджеров.")
+        if pages > 1:
+            controls.append([button(label, "report", {"month": month, "manager_page": dest})
+                             for label, dest in (("‹ Назад", page-1), ("Дальше ›", page+1)) if 0 <= dest < pages])
+        controls.append(button("Все менеджеры", "report", {"month": month}))
+        return screen(f"По менеджерам · {MONTHS[m-1]} {year}", lines, controls, report_month=month)
+
     def period_picker(self, action, params, target="report"):
         current = datetime.fromtimestamp(self.b.clock(), MOSCOW)
         month = params.get("month", current.strftime("%Y-%m"))
@@ -352,7 +394,8 @@ class Chat:
         if type(year) is not int or not 1 <= year <= 9999:
             raise ValueError("Некорректный год")
         is_orders = target == "orders"
-        origin = {"page": params.get("page", 0)}
+        filters = {"issuer_id": params["issuer_id"]} if not is_orders and "issuer_id" in params else {}
+        origin = {**filters, "page": params.get("page", 0)}
         if not is_orders or "month" in params:
             origin["month"] = month
         picker = {**origin, **({"scope": "orders"} if is_orders else {})}
@@ -369,7 +412,7 @@ class Chat:
             choices = []
             for i, label in enumerate(MONTHS, 1):
                 period = f"{year:04d}-{i:02d}"
-                choices.append(button(label, target, {"month":period}, selected=period == origin.get("month")))
+                choices.append(button(label, target, {**filters, "month":period}, selected=period == origin.get("month")))
             controls = [button("Изменить год", "pick_year", calendar)]
             if is_orders and "month" in origin:
                 controls.append(button("Все месяцы", "orders"))

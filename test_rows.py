@@ -61,7 +61,7 @@ class RowTests(unittest.TestCase):
 
         def staffed(db):
             control = db.get("control", "runtime")
-            control["employees"] = {"issuer": dict(id=TRAINER, name="Дарья", revision=1),
+            control["employees"] = {"issuer": dict(revision=1, members=[dict(id=TRAINER, name="Дарья", revision=1)]),
                                     "supervisor": dict(id=MANAGER, name="Лев", revision=1)}
             db.put("control", "runtime", "", control)
         self.store.transact(staffed, time.monotonic() + 10)
@@ -76,9 +76,12 @@ class RowTests(unittest.TestCase):
             self.register(user)
         self.invoke(self.telegram(OWNER))
         self.press(OWNER, "Сотрудники")
-        current = self.press(OWNER, role)
+        current = self.press(OWNER, "Менеджеры" if role == "Менеджер" else role)
+        if role == "Менеджер" and " · ID " in str(current):
+            current = self.press(OWNER, self.button(OWNER, " · ID "))
         if user:
-            self.press(OWNER, "Заменить сотрудника" if "Отозвать доступ" in str(current) else "Назначить по Telegram ID")
+            label = "Добавить менеджера" if role == "Менеджер" else "Назначить по Telegram ID"
+            self.press(OWNER, "Заменить сотрудника" if "Отозвать доступ" in str(current) else label)
             self.invoke(self.telegram(OWNER, text=str(user)))
         else:
             self.press(OWNER, "Отозвать доступ")
@@ -261,7 +264,7 @@ class RowTests(unittest.TestCase):
         issuer = topics(TRAINER)
         self.assertIn("Как выставить счёт", issuer)
         self.assertIn("Как отправить ссылку", issuer)
-        self.assertNotIn("Как работает отчёт", issuer)
+        self.assertIn("Как работает отчёт", issuer)
         old = self.telegram(TRAINER, label="Как выставить счёт")
         self.assertIn("Получить ссылку", self.press(TRAINER, "Как выставить счёт")["text"])
         self.press(TRAINER, "К разделам помощи")
@@ -394,8 +397,8 @@ class RowTests(unittest.TestCase):
         self.press(OWNER, "Сотрудники")
         self.assertIn("Отзыв доступа", self.press(OWNER, "❓ Помощь")["text"])
         self.assertIn("Менеджер", str(self.press(OWNER, "К сотрудникам")))
-        self.press(OWNER, "Менеджер")
-        self.press(OWNER, "Заменить сотрудника")
+        self.press(OWNER, "Менеджеры")
+        self.press(OWNER, "Добавить менеджера")
         self.assertIn("после подтверждения", self.press(OWNER, "❓ Помощь")["text"])
         self.invoke(self.telegram(OWNER, text=str(OTHER)))
         self.register(OTHER)
@@ -414,7 +417,7 @@ class RowTests(unittest.TestCase):
         with self.assertRaises(TelegramAPIError):
             self.invoke(old)
         self.invoke(self.telegram(OWNER))
-        for label in ("Сотрудники", "Менеджер", "Заменить сотрудника"):
+        for label in ("Сотрудники", "Менеджеры", "Добавить менеджера"):
             event = self.telegram(OWNER, label=label)
             event["callback_query"]["message"]["message_id"] = 18
             self.invoke(event)
@@ -430,8 +433,8 @@ class RowTests(unittest.TestCase):
         from telegram_transport import TelegramAPIError
         self.invoke(self.telegram(OWNER))
         self.press(OWNER, "Сотрудники")
-        self.press(OWNER, "Менеджер")
-        self.press(OWNER, "Заменить сотрудника")
+        self.press(OWNER, "Менеджеры")
+        self.press(OWNER, "Добавить менеджера")
         old = self.telegram(OWNER, label="❓ Помощь")
         self.api.failure = TelegramAPIError(503)
         with self.assertRaises(TelegramAPIError):

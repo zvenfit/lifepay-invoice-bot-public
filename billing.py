@@ -733,21 +733,30 @@ class Billing:
                 ORDER BY COALESCE(issue_date, paid_at, confirmed_at) DESC, id DESC
                 LIMIT :limit OFFSET :offset""",
                 {**params, "limit":REPORT_PAGE_SIZE, "offset":page*REPORT_PAGE_SIZE}).fetchall()
-        return format_report(self.staff, year, m, params["now"], total_kopecks, summary, rows, page, pages)
+        return format_report(self.staff.trainer_report_name, year, m, params["now"], total_kopecks, summary, rows, page, pages)
 
 
-def format_report(staff, year, m, now, total_kopecks, summary, rows, page, pages):
+def page_bounds(page, count, size):
+    if type(page) is not int or page < 0:
+        raise ValueError("Некорректная страница")
+    pages = max(1, (count + size - 1) // size)
+    page = min(page, pages - 1)
+    return page, pages, slice(page * size, (page + 1) * size)
+
+
+def format_report(report_name, year, m, now, total_kopecks, summary, rows, page, pages):
     n = summary["n"]
     month_name = f"{MONTHS[m-1]} {year}"
     total = rubles(total_kopecks)
+    scope = f" по ссылкам {report_name}" if report_name else ""
     if summary["undated"] or summary["disputed"]:
-        header = f"{month_name} · Сверенная сумма по ссылкам {staff.trainer_report_name} — {total}. Итог неполный."
+        header = f"{month_name} · Сверенная сумма{scope} — {total}. Итог неполный."
         if summary["undated"]:
             header += f" Оплат с неуточнённым месяцем: {summary['undated']}."
         if summary["disputed"]:
             header += f" Спорных попыток: {summary['disputed']}."
     else:
-        header = f"{month_name} · Оплачено по ссылкам {staff.trainer_report_name} — {total}"
+        header = f"{month_name} · Оплачено{scope} — {total}"
     return {"summary":header, "lines":[report_row(row, now, year) for row in rows],
             "count":n, "page":page, "pages":pages}
 

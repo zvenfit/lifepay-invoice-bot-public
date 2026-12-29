@@ -1,6 +1,6 @@
 """Telegram help pages. Return buttons only open existing screens."""
 from billing import Denied, ORDER_MARKS, REPORT_MARKS
-from chat import ACCESS_HINT, HELP, REPORT_GUIDE, AccessRequired, button, screen, status_guide
+from chat import ACCESS_HINT, HELP, AccessRequired, button, screen, status_guide
 
 CONFIRM = ("Проверьте сумму, назначение и пометку. «Получить ссылку» создаёт счёт в LIFE PAY. "
            "Нажмите один раз. Если ответа нет, проверьте этот же счёт.")
@@ -23,14 +23,15 @@ UNCERTAIN = ("Не выставляйте счёт повторно и не пр
 ACCESS = ("Откройте «Кто может выставлять ссылки». «Отключить» означает, что право уже есть. "
           "«Разрешить» выдаёт право. Для другого сотрудника сначала проверьте его Telegram ID.\n"
           "Отзыв доступа не отменяет созданные ссылки и не удаляет историю.")
-EMPLOYEE_ACCESS = ("В «Сотрудниках» выберите роль. Менеджер выставляет счета и отменяет свои неоплаченные счета. "
-                   "Управляющий видит все счета и отчёт, обновляет статусы и сверяет чеки. "
-                   "У каждой роли свой аккаунт. Владелец также может отменять неоплаченные счета и менять состав команды.\n\n"
+EMPLOYEE_ACCESS = ("В «Сотрудниках» откройте «Менеджеры» → «Добавить менеджера». Остальные сохранят доступ. "
+                   "Для замены или отзыва выберите конкретного человека по имени и ID. "
+                   "Отзыв доступа сохраняет счета, выданные ссылки и историю оплат.\n\n"
+                   "Менеджеры видят только свои счета и отчёт. Управляющий один, видит все счета и отчёты, "
+                   "обновляет статусы и сверяет чеки. Владелец также меняет состав команды и может отменять счета. "
+                   "Для каждой роли нужен отдельный аккаунт.\n\n"
                    "Попросите сотрудника отправить /start боту в личном чате и передать вам ID. "
                    "Введите ID, сверьте имя и цифры, затем подтвердите назначение. "
-                   "Сообщите сотруднику, что можно нажать «🔄 Проверить доступ» под сообщением с ID. "
-                   "При замене прежний сотрудник сразу потеряет доступ. "
-                   "Отзыв доступа сохраняет счета, выданные ссылки и историю оплат. "
+                   "Сотрудник может нажать «🔄 Проверить доступ» под сообщением с ID. "
                    "«Обновить» показывает текущие назначения.")
 STAFF_ID_HELP = ("Попросите сотрудника отправить /start в личном чате с ботом и скопировать Telegram ID. "
                  "Введите ID в течение двух дней. Сверьте имя и цифры. "
@@ -54,7 +55,7 @@ def directory(bot, actor, topic):
     staff = b.staff
     issuer = b.issuer_status(actor)
     all_orders = bot.chat.can_view_all(actor)
-    reports = actor in (staff.owner, staff.manager)
+    reports = bot.chat.can_report(actor)
     if not (issuer or all_orders or reports):
         raise AccessRequired(ACCESS_HINT)
     pages = {}
@@ -72,8 +73,8 @@ def directory(bot, actor, topic):
             pages["cancel"] = ("Как отменить счёт", f"Откройте {scope} неоплаченный счёт до истечения ссылки "
                                "и нажмите «Отменить счёт».\n" + CANCEL)
     if reports:
-        pages["monthly"] = ("Как работает отчёт", REPORT_GUIDE)
-        pages["total"] = ("Как считается сумма", bot.chat.total_guide())
+        pages["monthly"] = ("Как работает отчёт", bot.chat.report_guide(actor))
+        pages["total"] = ("Как считается сумма", bot.chat.total_guide(actor))
         pages["missing"] = ("Почему оплаты нет в отчёте", MISSING)
     if actor == staff.owner:
         pages["access"] = ("Как изменить доступ", EMPLOYEE_ACCESS if hasattr(staff, "roles") else ACCESS)
