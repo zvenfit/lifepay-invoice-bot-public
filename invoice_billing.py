@@ -2,7 +2,7 @@
 from collections import Counter
 from datetime import datetime
 
-from billing import (Billing, Denied, ORDER_PAGE_SIZE, REPORT_PAGE_SIZE, format_report, month_bounds,
+from billing import (Billing, Denied, ORDER_PAGE_SIZE, REPORT_PAGE_SIZE, format_report, month_bounds, page_bounds,
                      api_amount, issued_bill, matches_amount, valid_invoice_description, zoned_timestamp)
 from simulator import MOSCOW
 from employees import Employees
@@ -42,14 +42,6 @@ def periods(a):
     return result
 
 
-def page_bounds(page, count, size):
-    if type(page) is not int or page < 0:
-        raise ValueError("Некорректная страница")
-    pages = max(1, (count + size - 1) // size)
-    page = min(page, pages - 1)
-    return page, pages, slice(page * size, (page + 1) * size)
-
-
 class RowBilling:
     browser_demo = is_demo = rehearsal = False
     require_issuance = Billing.require_issuance
@@ -65,7 +57,7 @@ class RowBilling:
         self.effect = None
 
     def issuer_status(self, actor):
-        return actor is not None and actor == self.staff.trainer
+        return actor in self.staff.issuers
 
     def can_reconcile(self, actor):
         return actor is not None and actor in (self.staff.owner, self.staff.manager)
@@ -86,7 +78,7 @@ class RowBilling:
         elif bound != {"terms": terms, "order_id": oid}:
             raise StateUnavailable("Не подтверждены условия или заказ согласования")
 
-    def monthly_report(self, month, page=0):
+    def _report_rows(self, month):
         start, end = month_bounds(month)
         now = self.clock()
         rows = dict(self.db.scan("reports", month))
@@ -106,15 +98,59 @@ class RowBilling:
             if (counted or undated or disputed or (issue is not None and start <= issue < end)
                     or (not issue and not paid and not confirmed and now >= start)):
                 listed.append(dict(a, counted=counted, undated=undated, disputed=disputed))
+        # Older report indexes contain an order reference but no author. Read in batches,
+        # without rewriting history or attributing a sale to the current roster.
+        missing = sorted({a["order_id"] for a in listed if "trainer" not in a})
+        for i in range(0, len(missing), 50):
+            self.db.prefetch(*(key("orders", "id", oid) for oid in missing[i:i+50]))
+        for a in listed:
+            if "trainer" not in a:
+                order = self.db.get("orders", "id", a["order_id"])
+                a["trainer"] = order and order.get("trainer")
+            if type(a["trainer"]) is not int or not 0 < a["trainer"] < 2**52:
+                raise StateUnavailable("Не подтверждён автор счёта")
+        return listed
+
+    def manager_totals(self, actor, month, page):
+        if not self.can_reconcile(actor):
+            raise Denied()
+        totals = {uid: {"amount": 0, "paid": 0, "partial": False} for uid in self.staff.issuers}
+        for a in self._report_rows(month):
+            group = totals.setdefault(a["trainer"], {"amount": 0, "paid": 0, "partial": False})
+            if a["counted"]:
+                group["paid"] += 1
+                group["amount"] += a["amount"]
+            if a["undated"] or a["disputed"]:
+                group["partial"] = True
+        page, pages, window = page_bounds(page, len(totals), 8)
+        members = list(totals)[window]
+        self.db.prefetch(*(key("access", "former", uid) for uid in members if uid not in self.staff.issuers))
+        return page, pages, [dict(totals[uid], id=uid, label=self.staff.report_label(uid)) for uid in members]
+
+    def monthly_report(self, month, page=0, *, actor, issuer_id=None):
+        if not self.can_reconcile(actor):
+            self.require_issuer(actor)
+            if issuer_id is not None and issuer_id != actor:
+                raise Denied()
+            issuer_id = actor
+        listed = self._report_rows(month)
+        if issuer_id is not None:
+            listed = [a for a in listed if a["trainer"] == issuer_id]
         listed.sort(key=lambda r: (r["issued_at"] or r["created_at"] or r["paid_at"] or
                                     r["confirmed_at"] or 0, r["id"]), reverse=True)
         counts = Counter(a["order_id"] for a in listed)
         page, pages, window = page_bounds(page, len(listed), REPORT_PAGE_SIZE)
         summary = {"n": len(listed), "undated": sum(a["undated"] for a in listed),
                    "disputed": sum(a["disputed"] for a in listed)}
-        return format_report(self.staff, *map(int, month.split("-")), now,
-                             sum(a["amount"] for a in listed if a["counted"]), summary,
-                             [dict(a, attempts_in_list=counts[a["order_id"]]) for a in listed[window]], page, pages)
+        paid = [a for a in listed if a["counted"]]
+        result = format_report("менеджеров" if issuer_id is None else None, *map(int, month.split("-")), self.clock(),
+                               sum(a["amount"] for a in paid), summary,
+                               [dict(a, attempts_in_list=counts[a["order_id"]]) for a in listed[window]], page, pages)
+        if issuer_id is not None:
+            title = self.staff.report_label(issuer_id) if self.can_reconcile(actor) else "Мои оплаты"
+            result["summary"] = title + "\n" + result["summary"]
+        result["summary"] += f"\nОплат за месяц — {len(paid)}"
+        return result
 
     def counter(self, name):
         return self.read_counter(self.db, name)
@@ -238,7 +274,7 @@ class RowBilling:
             summary = {k: a[k] for k in ("order_id", "id", "number", "state", "code", "active", "created_at",
                                           "issued_at", "paid_at", "confirmed_at", "expires")}
             for bucket in periods(a):
-                self.db.put("reports", bucket, idx, dict(summary, amount=order["amount"]))
+                self.db.put("reports", bucket, idx, dict(summary, amount=order["amount"], trainer=order["trainer"]))
         self.save_order(order)
 
     def confirm(self, actor, oid, generation=0):

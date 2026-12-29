@@ -8,7 +8,7 @@ import secrets
 import time
 
 from billing import Billing, Denied
-from employees import CONTROL, vacant, remember_start
+from employees import CONTROL, vacant, remember_start, upgrade_roster
 from chat import Chat, CANCEL_LABEL, CANCEL_OFFER_LABEL, CONFIRM_LABEL, AccessRequired, access_request
 from cloud_state import StateBusy, StateUnavailable, retry_state_change, state_time_remaining
 from invoice_billing import RowBilling, sequence
@@ -98,7 +98,7 @@ class Runtime:
 
     def check(self, db, *, live=True):
         control = db.get(*CONTROL)
-        if not control or control["binding"] != self.binding or control["schema"] != 2:
+        if not control or control["binding"] != self.binding or control["schema"] != 3:
             raise StateUnavailable("Не подтверждена привязка рабочей базы")
         if live and (control["active"] != self.release or control["mode"] != mode(self.config)):
             raise StateUnavailable("Версия не активна")
@@ -122,7 +122,7 @@ class Runtime:
                                   self.finish_deadline, retryable=self.store.retryable)
 
     def initial_control(self):
-        return {"binding": self.binding, "schema": 2, "employees": vacant(), "active": self.release, "mode": "paused",
+        return {"binding": self.binding, "schema": 3, "employees": vacant(), "active": self.release, "mode": "paused",
                 "generation": secrets.token_hex(16)}
 
     def initialize(self, db):
@@ -154,7 +154,11 @@ class Runtime:
             for name in ("order", "attempt"):
                 RowBilling.read_counter(db, name)
             return control
-        control = self.check(db, live=False)
+        if control and control.get("schema") == 2:
+            if mode(self.config) != "paused" or control["binding"] != self.binding:
+                raise StateUnavailable("Для перехода на несколько менеджеров нужна пауза и прежний владелец")
+        else:
+            control = self.check(db, live=False)
         b = RowBilling(db, self.config, self.clock)
         b.counter("order")
         b.counter("attempt")
@@ -179,6 +183,8 @@ class Runtime:
                 raise StateBusy("Дождитесь завершения обработки чатов")
         if control["schema"] == 1:
             control = dict(self.initial_control(), legacy_trainer=control["binding"][1])
+        elif control["schema"] == 2:
+            control = dict(control, schema=3, employees=upgrade_roster(control["employees"]))
         db.put(*CONTROL, dict(control, active=self.release, mode=mode(self.config),
                               generation=secrets.token_hex(16), rollback=False))
 
@@ -411,7 +417,9 @@ class Runtime:
             if gate:
                 action, params = gate
                 result = bot.screen_for(actor, action, params, None)
-                if "_order_list" in payload:
+                # The roster can keep its headcount while names, IDs and action revisions change.
+                roster = action == "staff_role" and params.get("role") == "issuer" and "target" not in params
+                if "_order_list" in payload or (roster and "_prompt" not in payload):
                     return bot.render(db, actor, payload["message_id"], result, self.clock())
                 if (action in ("report", "help", "employees", "staff_role") and "_prompt" not in payload
                         and bot.screen_changed(result, payload)):
