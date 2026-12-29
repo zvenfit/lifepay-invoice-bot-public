@@ -7,7 +7,7 @@ import time
 
 
 _active = ContextVar("telegram_timing", default=None)
-_METHODS = {"editMessageText": "edit", "sendMessage": "send", "answerCallbackQuery": "ack"}
+_METHODS = {"editMessageText": "edit", "sendMessage": "send", "sendPhoto": "photo", "answerCallbackQuery": "ack"}
 
 
 class TelegramTiming:

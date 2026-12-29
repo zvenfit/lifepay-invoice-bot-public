@@ -3,7 +3,7 @@ from decimal import Decimal
 import http.client
 import json
 import re
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode
 
 
 API_KEY_FIELD = "apikey"
@@ -46,17 +46,26 @@ def _number(value):
     return value if re.fullmatch(r"[0-9]{1,40}", value) else None
 
 
-def _sbp_url(value):
-    if not isinstance(value, str) or len(value) > 4096 or any(c.isspace() for c in value):
-        return None
-    try:
-        parts = urlsplit(value)
-        if (parts.scheme == "https" and parts.netloc.lower() in ("web.qr.nspk.ru", "qr.nspk.ru")
-                and parts.path.startswith("/") and len(parts.path) > 1):
-            return value
-    except ValueError:
-        pass
-    return None
+def _sbp_links(data, amount):
+    """Keep the original provider URLs. A mismatched pair needs reconciliation by number."""
+    web, direct = data.get("paymentUrlWeb"), data.get("paymentUrl")
+    target = None
+    for url, host in ((web, "web.qr.nspk.ru"), (direct, "qr.nspk.ru")):
+        if url is None or url == "":
+            continue
+        prefix = "https://" + host + "/"
+        if (not isinstance(url, str) or len(url) > 4096 or not url.startswith(prefix)
+                or not re.fullmatch(r"[A-Za-z0-9]+(?:\?[A-Za-z0-9&=+%_.~-]+)?", url[len(prefix):])):
+            return None, None
+        if target is not None and target != url[len(prefix):]:
+            return None, None
+        target = url[len(prefix):]
+    if target:
+        params = parse_qs(target.partition("?")[2], keep_blank_values=True)
+        if (("sum" in params and params["sum"] != [str(int(Decimal(amount) * 100))])
+                or ("cur" in params and params["cur"] != ["RUB"])):
+            return None, None
+    return web or None, direct or None
 
 
 class LifePay:
@@ -82,9 +91,14 @@ class LifePay:
             raise ValueError("Некорректные параметры ручного счёта СБП")
         # attempt_id is a local claim, not a provider idempotency key.
         data = self._data("POST", "/v1/bill", {**body, **self._credentials})
+        status = data.get("status", 0)
+        web, direct = None, None
+        if type(status) is int and status in (0, 15):
+            web, direct = _sbp_links(data, body["amount"])
         return {"code": 0, "data": {
             "number": _number(data.get("number")),
-            "paymentUrlWeb": _sbp_url(data.get("paymentUrlWeb")) or _sbp_url(data.get("paymentUrl")),
+            "paymentUrlWeb": web,
+            "paymentUrl": direct,
             "interval": data.get("interval"),
             "created": data.get("created"),
             **{key: data[key] for key in ("amount", "method") if key in data},

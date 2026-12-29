@@ -312,6 +312,19 @@ class ContractTests(unittest.TestCase):
             self.assertIn("Итог неполный", self.b.report(month))
         self.assertTrue(self.b.report("2026-12").endswith("0 ₽"))
 
+    def test_mixed_sbp_links_keep_number_for_status_but_are_not_offered(self):
+        for web, direct in (("A"*32, "B"*32), ("A"*32, "A"*32 + "?sum=34000"),
+                            ("A"*32 + "?sum=100&cur=RUB",)*2):
+            with self.subTest(direct=direct):
+                self.create_data.update(paymentUrlWeb="https://web.qr.nspk.ru/" + web,
+                                        paymentUrl="https://qr.nspk.ru/" + direct)
+                attempt = self.last(self.invoice())
+                self.assertEqual((attempt["state"], attempt["number"], attempt["url"]),
+                                 ("review", str(self.sequence), None))
+        self.now += 8
+        self.b.poll()
+        self.assertEqual(self.last(attempt["order_id"])["state"], "paid")
+
     def test_missing_web_link_fallback_missing_number_and_duplicate_number(self):
         self.create_data.update(paymentUrlWeb=None, paymentUrl="https://qr.nspk.ru/fallback")
         first = self.invoice()

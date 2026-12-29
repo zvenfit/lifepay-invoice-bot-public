@@ -41,6 +41,24 @@ class TelegramTransportTests(unittest.TestCase):
         self.assertTrue(self.api.call("sendMessage", {"chat_id": 10, "text": "fixture"}))
         self.connect.assert_called_once_with(("api.telegram.org", 443), 10, None)
 
+    def test_photo_and_caption_travel_in_one_request(self):
+        from email import policy
+        from email.parser import BytesParser
+
+        payload = {"chat_id": 10, "caption": "Оплата\nhttps://example.invalid/?sum=87500&cur=RUB",
+                   "photo": b"\x89PNG\r\n\x1a\n\xff\x00"}
+        self.api.call("sendPhoto", payload)
+        writes = b"".join(args[0] for args, _ in self.tls_socket.sendall.call_args_list)
+        self.assertEqual(writes.count(b"POST "), 1)
+        line, body = writes.split(b"\r\n", 1)
+        self.assertIn(b"/sendPhoto ", line)
+        message = BytesParser(policy=policy.default).parsebytes(body)
+        parts = {part.get_param("name", header="content-disposition"): part for part in message.iter_parts()}
+        self.assertEqual(parts["photo"].get_content_type(), "image/png")
+        for field, value in payload.items():
+            self.assertEqual(parts[field].get_payload(decode=True),
+                             value if isinstance(value, bytes) else str(value).encode())
+
     def test_stalled_selected_tls_and_primary_tcp_do_not_hold_up_one_post(self):
         release = Event()
         selected_raw, primary_raw = Mock(), Mock()
