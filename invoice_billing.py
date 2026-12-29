@@ -273,9 +273,26 @@ class RowBilling:
         if result is None or a["number"] or self.db.get("refs", "number", result[0]):
             return
         number, url, issued, delay, conflict = result
+        if issued:
+            a["expires"] = issued + effect["payload"]["ttl"] * 60
+        data = response["data"]
+        if url and data.get("paymentUrlWeb") and data.get("paymentUrl"):
+            a["qr_url"] = data["paymentUrl"]
         a.update(number=number, url=url, issued_at=issued, delay=delay, state="waiting" if url else "review",
                  next_poll=self.clock() + delay, contract_conflict=int(conflict))
         self.save_attempt(order, a)
+
+    def shareable_bill(self, actor, oid, aid):
+        if not self.issuer_status(actor):
+            return
+        order, history = self.details(actor, oid)
+        if not self.can_issue_order(actor, order) or any(a["state"] == "paid" for a in history):
+            return
+        a = next((a for a in history if a["active"]), None)
+        if (a and a["id"] == aid and a["state"] == "waiting" and not a.get("cancel_requested")
+                and a.get("qr_url") and a["url"] and self.clock() < a["expires"]):
+            return dict(amount=order["amount"], web=a["url"], direct=a["qr_url"],
+                        start=a["issued_at"] or a["created_at"], expires=a["expires"])
 
     def cancel_target(self, actor, order, attempts):
         if self.issuance_paused or any(a["state"] == "paid" for a in attempts):
@@ -312,6 +329,7 @@ class RowBilling:
         # Reserve the one POST and retire the link atomically. Older readers
         # also keep a pending bill without a URL in review after rollback.
         a.update(cancel_requested=True, state="review", code=None, url=None)
+        a.pop("qr_url", None)
         self.save_attempt(order, a)
         return True
 

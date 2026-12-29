@@ -5,6 +5,7 @@ from functools import lru_cache
 from io import BufferedReader, RawIOBase
 import json
 import re
+import secrets
 import socket
 import time
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
@@ -433,6 +434,18 @@ class TelegramHTTPSHandler(HTTPSHandler):
         return HTTPSConnection(host, **kwargs)
 
 
+def photo_upload(params):
+    boundary = secrets.token_hex(24)
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{params["chat_id"]}\r\n',
+        f'--{boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{params["caption"]}\r\n',
+        f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="sbp.png"\r\n'
+        'Content-Type: image/png\r\n\r\n',
+    ]
+    body = "".join(parts).encode() + params["photo"] + f"\r\n--{boundary}--\r\n".encode()
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
 class TelegramAPI:
     def __init__(self, token, *, fallback_ipv4=None, deadline=None):
         if not isinstance(token, str) or not re.fullmatch(r"[1-9][0-9]{0,19}:[A-Za-z0-9_-]+", token):
@@ -457,10 +470,14 @@ class TelegramAPI:
             self._https.invalidate()
 
     def call(self, method, params):
-        if method not in ("getUpdates", "sendMessage", "editMessageText", "answerCallbackQuery"):
+        if method == "sendPhoto":
+            body, content_type = photo_upload(params)
+        elif method in ("getUpdates", "sendMessage", "editMessageText", "answerCallbackQuery"):
+            body, content_type = json.dumps(params).encode(), "application/json"
+        else:
             raise ValueError("Неизвестный метод Telegram Bot API")
-        request = Request(self._base + "/" + method, data=json.dumps(params).encode(),
-                          headers={"Content-Type": "application/json"}, method="POST")
+        request = Request(self._base + "/" + method, data=body,
+                          headers={"Content-Type": content_type}, method="POST")
         timeout = params["timeout"] + 10 if method == "getUpdates" else 10
         code = 502
         try:

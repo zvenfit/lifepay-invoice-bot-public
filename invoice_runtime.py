@@ -13,6 +13,7 @@ from chat import Chat, CANCEL_LABEL, CANCEL_OFFER_LABEL, CONFIRM_LABEL, AccessRe
 from cloud_state import StateBusy, StateUnavailable, retry_state_change, state_time_remaining
 from invoice_billing import RowBilling, sequence
 from invoice_store import TABLES, key
+from payment_qr import payment_photo
 from pilot import Config, account_fingerprint
 from telegram_bot import (TelegramBot, BUTTON_TTL, FORM_TTL, UPDATE_RETENTION, ONE_SHOT, CONFIRM_ACTIONS,
                           PRICE_FORM_ACTIONS, STALE_BUTTON_HINT, CARD_BUTTONS, CARD_VERSION, price_buttons,
@@ -361,6 +362,8 @@ class Runtime:
                     db.put(*cursor, {"uid": uid, "expires_at": expires})
                 if b.effect:
                     record.update(order=b.effect["order_id"], issuing=b.effect["kind"] == "create")
+                    if record["issuing"]:
+                        record["issued_attempt"] = b.effect["attempt"]
                     if spec:
                         record["list_origin"] = {k: v for k, v in spec["params"].items()
                                                  if k in ("list_month", "list_page")}
@@ -488,6 +491,11 @@ class Runtime:
             if (db.get(*lock) or {}).get("owner") != self.owner:
                 raise StateUnavailable("Чат уже обрабатывается другим вызовом")
 
+        def shareable(billing, record):
+            if (record.get("issued_attempt") and saved.get("_offer_link")
+                    and record["grant"] == billing.staff.grant(actor)):
+                return billing.shareable_bill(actor, record["order"], record["issued_attempt"])
+
         def prepare(db, *, send=False):
             db.prefetch(CONTROL, lock, update)
             self.check(db)
@@ -500,22 +508,24 @@ class Runtime:
             if saved.get("_grant") != billing.staff.grant(actor):
                 bot = Dialogue(billing, self.api)
                 current = bot.render(db, actor, mid, bot.home(actor, show_id=True), self.clock())
-                return self.outgoing(current), []
+                return self.outgoing(current), [], None
             if action == "open":
-                return self.payment_card(db, saved)
+                card, buttons = self.payment_card(db, saved)
+                return card, buttons, shareable(billing, db.get(*update))
             # Admission already built the home screen. Only a fallback after
             # a failed edit needs another render in the same invocation.
             if action != "help" and (not send or (mid is None and saved.get("_trainer_home"))) and billing.issuer_status(actor):
-                return self.outgoing(saved), []
+                return self.outgoing(saved), [], None
             checked = self.recheck(Dialogue(billing, self.api), db, saved)
-            return self.outgoing(checked), []
+            return self.outgoing(checked), [], None
 
         presented = []
+        bill = photo = None
         delivered, sending, retry = False, False, True
         try:
             state_time_remaining(self.deadline)
             if mid and (actor != self.config.staff.owner or action in ("open", "help", "orders")):
-                payload, presented = self.transaction(prepare)
+                payload, presented, bill = self.transaction(prepare)
             else:
                 payload = self.outgoing(saved)
             if mid:
@@ -529,12 +539,18 @@ class Runtime:
                     elif error.code != 400:
                         raise
             if not delivered:
-                payload, presented = self.transaction(lambda db: prepare(db, send=True))
+                payload, presented, bill = self.transaction(lambda db: prepare(db, send=True))
                 state_time_remaining(self.deadline)
                 sending, retry = True, False
                 with telegram_request("sendMessage"):
                     self.api.call("sendMessage", payload)
                 delivered = True
+            # Encode outside YDB while the chat is still locked. This is not permission to send.
+            if bill and time.monotonic() < self.deadline:
+                try:
+                    photo = payment_photo(actor, **bill)
+                except ValueError:
+                    logging.warning("Не удалось подготовить QR по выставленному счёту")
         except TelegramAPIError as error:
             retry = (isinstance(error, TelegramNotSent) or error.code == 429 or
                      (not sending and error.code not in (400, 403)))
@@ -560,7 +576,19 @@ class Runtime:
                 record["payload"] = saved if pending else None
                 db.put(*update, record)
                 db.delete(*lock)
-            self.persist_result(finish)
+                # Only this commit can release the exact photo prepared for this attempt.
+                if photo is not None:
+                    self.check(db)
+                    return shareable(RowBilling(db, self.config, self.clock), record) == bill
+            send_photo = self.persist_result(finish)
+
+        if send_photo and time.monotonic() < self.deadline and self.clock() < bill["expires"]:
+            try:
+                with telegram_request("sendPhoto"):
+                    self.api.call("sendPhoto", photo)
+            except TelegramAPIError:
+                # Delivery may have succeeded. The private card already offers the same link.
+                logging.warning("Не удалось подтвердить отправку QR по выставленному счёту")
 
 
 def run_event(event, store, settings, api, provider, login, release, *, clock=time.time, deadline=None):

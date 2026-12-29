@@ -7,6 +7,10 @@ CONFIRM = ("Проверьте сумму, назначение и пометк�
 SHARE = ("Нажмите «Скопировать ссылку». Если кнопки нет, скопируйте адрес из текста карточки "
          "или из кнопки «Открыть ссылку для клиента». Проверьте адресата и отправьте только ссылку. "
          "Бот не отправляет её за вас.")
+SHARE_QR = ("После «Получить ссылку» проверьте сумму, срок и адресата. Перешлите клиенту только "
+            "сообщение с QR-кодом и подписью. В карточке счёта может быть внутренняя пометка.\n"
+            "Если QR не пришёл, нажмите «Скопировать ссылку» в том же счёте. "
+            "Повторно выставлять счёт не нужно. После истечения срока сначала проверьте оплату.")
 CANCEL = ("Сверьте номер LIFE PAY, сумму и сотрудника. «Подтвердить отмену» запускает отмену. "
           "Если клиент уже заплатил, вернитесь к счёту и проверьте оплату. "
           "Дождитесь статуса «Отменён». При сомнении не повторяйте отмену.")
@@ -55,7 +59,7 @@ def directory(bot, actor, topic):
     if issuer and not b.issuance_paused:
         pages["create"] = ("Как выставить счёт", "Откройте «Новый счёт», выберите сумму. "
                            "Добавьте пометку или нажмите «Без пометки».\n" + CONFIRM)
-        pages["share"] = ("Как отправить ссылку", SHARE)
+        pages["share"] = ("Как отправить ссылку", SHARE_QR if hasattr(staff, "roles") else SHARE)
     if issuer or all_orders:
         listing = "Все счета" if all_orders else "Мои счета"
         pages["check"] = ("Как проверить оплату", f"Откройте «{listing}», выберите счёт и нажмите "
@@ -87,7 +91,7 @@ def directory(bot, actor, topic):
     return screen(title, [text], [button("К разделам помощи", "help", {"topic": "menu"})])
 
 
-def card_help(card, ref):
+def card_help(card, ref, share):
     if card.get("cancel_target"):
         return screen("Отмена счёта", [CANCEL, "«‹ Назад» в подтверждении оставляет счёт без изменений."],
                       [button("К подтверждению отмены", "open", ref)])
@@ -118,7 +122,7 @@ def card_help(card, ref):
     elif mark == ORDER_MARKS["processing"]:
         lines.append("Дождитесь результата. Не просите клиента платить повторно.")
     elif card["order"]["can_copy"] and ref.get("own_link", True):
-        lines.append(SHARE)
+        lines.append(share)
     else:
         lines.append("Подтверждения оплаты пока нет.")
     if any(option["label"] == "Обновить статус" for option in card["buttons"]):
@@ -154,5 +158,5 @@ def help_screen(bot, actor, params):
     if topic == "card":
         ref = params["card"]
         card = bot.call_chat(actor, "open", ref)
-        return card_help(card, ref)
+        return card_help(card, ref, SHARE_QR if hasattr(bot.chat.b.staff, "roles") else SHARE)
     return directory(bot, actor, topic)

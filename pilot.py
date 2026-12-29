@@ -60,7 +60,7 @@ class Config:
         directory = Path(raw["data_dir"]).expanduser()
         if not directory.is_absolute():
             directory = base_directory / directory
-        ttl = raw.get("ttl_minutes", 60)
+        ttl = raw.get("ttl_minutes", 1440 if cloud else 60)
         if type(ttl) is not int or not 5 <= ttl <= 4320:
             raise ValueError("Срок ссылки должен быть от 5 до 4320 минут")
         if cloud:

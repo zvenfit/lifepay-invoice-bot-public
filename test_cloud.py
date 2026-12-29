@@ -516,6 +516,8 @@ class CloudTest(unittest.TestCase):
                 release.assert_not_called()
 
     def test_route_probe_time_counts_towards_report_deadline(self):
+        # The handler checks button expiry against the system clock.
+        self.now = int(datetime.now(timezone.utc).timestamp())
         self.invoke({"operation": "initialize"})
         self.invoke(self.telegram(OWNER))
         report = self.telegram(OWNER, label="Отчёт за месяц")

@@ -11,6 +11,7 @@ import test_cloud as old
 from test_telegram import OWNER, TRAINER, MANAGER, OTHER
 from invoice_store import UnitOfWork
 from invoice_runtime import run_event
+from lifepay import LifePay
 
 
 class MemoryRows:
@@ -134,6 +135,120 @@ class RowTests(unittest.TestCase):
     def press(self, actor, label):
         self.invoke(self.telegram(actor, label=label))
         return self.api.last(actor)
+
+    def test_issue_one_forwardable_qr_for_the_same_bill(self):
+        from datetime import datetime
+        import segno
+        from simulator import MOSCOW
+        self.now = int(datetime(2030, 12, 31, 23, 58, 59, tzinfo=MOSCOW).timestamp())
+        self.settings["issuance_paused"] = False
+        self.switch("b"*32, self.version)
+        self.invoke(self.telegram(TRAINER))
+        self.press(TRAINER, "Новый счёт")
+        self.press(TRAINER, "875 ₽")
+        self.invoke(self.telegram(TRAINER, text="Занятие утром"))
+        issue = self.telegram(TRAINER, label="Получить ссылку")
+        again = self.telegram(TRAINER, label="Получить ссылку")
+        target = "X"*32 + "?type=02&bank=100000000007&sum=87500&cur=RUB&crc=ABCD"
+        web, direct = "https://web.qr.nspk.ru/" + target, "https://qr.nspk.ru/" + target
+        calls = []
+
+        def exchange(method, path, body):
+            calls.append((method, path, body["ttl"], body["send_sms"]))
+            self.now += 2
+            return {"code": 0, "data": {"number": "123", "status": 15, "created": self.now,
+                                        "paymentUrlWeb": web, "paymentUrl": direct}}
+
+        self.provider = LifePay("demo", "demo", transport=exchange)
+        with patch("segno.make_qr", wraps=segno.make_qr) as encode:
+            self.invoke(issue)
+        self.assertEqual(encode.call_args.args[0], direct)
+        self.invoke(issue)
+        self.invoke(again)
+        self.assertEqual(calls, [("POST", "/v1/bill", 1440, False)])
+        photo, = [p for method, p in self.api.history if method == "sendPhoto"]
+        self.assertEqual(photo["chat_id"], TRAINER)
+        self.assertNotIn("reply_markup", photo)
+        self.assertTrue(photo["photo"].startswith(b"\x89PNG\r\n\x1a\n"))
+        for value in (web, "875 ₽", "31.12.2030 23:59", "01.01.2031 23:59", "МСК"):
+            self.assertIn(value, photo["caption"])
+        for private in (direct, "Занятие утром", str(TRAINER)):
+            self.assertNotIn(private, photo["caption"])
+
+    def short_sbp_bill(self):
+        target = "X"*32
+        data = {"number": "123", "paymentUrlWeb": "https://web.qr.nspk.ru/" + target,
+                "paymentUrl": "https://qr.nspk.ru/" + target}
+        self.provider = LifePay("demo", "demo", transport=lambda *_: {"code": 0, "data": data})
+        return data["paymentUrlWeb"]
+
+    def test_revoke_after_private_card_stops_photo(self):
+        issue = self.confirmation()
+        revoke = self.staff_action(pending=True)
+        web = self.short_sbp_bill()
+        call = self.api.call
+
+        def revoke_on_card(method, params):
+            result = call(method, params)
+            if method == "editMessageText" and web in params["text"]:
+                self.invoke(revoke)
+            return result
+
+        with patch.object(self.api, "call", side_effect=revoke_on_card):
+            self.invoke(issue)
+        self.assertIn(web, self.api.last(TRAINER)["text"])
+        self.assertNotIn("sendPhoto", [method for method, _ in self.api.history])
+
+    def check_change_during_qr_generation(self, change):
+        import segno
+        issue = self.confirmation()
+        self.short_sbp_bill()
+        encode = segno.make_qr
+
+        def change_during_encoding(*args, **kwargs):
+            change()
+            return encode(*args, **kwargs)
+
+        with patch("segno.make_qr", side_effect=change_during_encoding) as render, \
+                patch.object(self.provider, "create", wraps=self.provider.create) as create:
+            self.invoke(issue)
+            self.invoke(issue)
+        render.assert_called_once()
+        create.assert_called_once()
+        self.assertNotIn("sendPhoto", [method for method, _ in self.api.history])
+
+    def test_revoke_during_qr_generation_stops_photo(self):
+        self.check_change_during_qr_generation(self.staff_action)
+
+    def test_payment_during_qr_generation_stops_photo(self):
+        def confirm_payment():
+            with patch.object(self.provider, "status", return_value={"number": "123", "status": 10}) as read:
+                self.invoke({"messages": [{}]})
+                read.assert_called_once_with("123")
+
+        self.check_change_during_qr_generation(confirm_payment)
+        self.invoke(self.telegram(TRAINER))
+        self.assertIn("Оплачено", self.press(TRAINER, self.button(TRAINER, "Счёт №1"))["text"])
+
+    def test_uncertain_photo_is_not_replayed_and_same_link_remains_available(self):
+        from telegram_transport import TelegramAPIError
+        issue = self.confirmation()
+        web = self.short_sbp_bill()
+        call = self.api.call
+
+        def lose_reply(method, params):
+            result = call(method, params)
+            if method == "sendPhoto":
+                raise TelegramAPIError(None)
+            return result
+
+        with patch.object(self.api, "call", side_effect=lose_reply), self.assertLogs(level="WARNING") as logs:
+            self.invoke(issue)
+            self.invoke(issue)
+        self.assertNotIn(web, str(logs.output))
+        self.invoke(self.telegram(TRAINER))
+        self.assertIn(web, self.press(TRAINER, self.button(TRAINER, "Счёт №1"))["text"])
+        self.assertEqual([method for method, _ in self.api.history].count("sendPhoto"), 1)
 
     def test_home_help_follows_roles_and_ignores_old_topics_after_revocation(self):
         self.settings["issuance_paused"] = False
@@ -363,6 +478,7 @@ class RowTests(unittest.TestCase):
         self.assertNotIn("Номер LIFE PAY", self.api.last(OWNER)["text"])
 
     def test_bill_help_reads_current_state_without_polling_or_repeating_cancellation(self):
+        self.settings["ttl_minutes"] = 60
         self.invoke(self.confirmation())
         with patch.object(self.provider, "status", wraps=self.provider.status) as status, \
                 patch.object(self.provider, "cancel", create=True) as cancel:
@@ -590,6 +706,7 @@ class RowTests(unittest.TestCase):
         self.assertNotIn(self.provider.link(1), str(reply))
 
     def test_cancel_rechecks_release_and_expiry_and_rejects_foreign_callback(self):
+        self.settings["ttl_minutes"] = 60
         self.invoke(self.confirmation())
         self.invoke(self.telegram(TRAINER, label="Отменить счёт"))
         confirm = self.telegram(TRAINER, label="Подтвердить отмену")
