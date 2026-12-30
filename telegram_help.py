@@ -1,6 +1,6 @@
 """Telegram help pages. Return buttons only open existing screens."""
 from billing import Denied, ORDER_MARKS, REPORT_MARKS
-from chat import ACCESS_HINT, HELP, AccessRequired, button, screen, status_guide
+from chat import ACCESS_HINT, HELP, ORDER_FILTER_HELP, AccessRequired, button, screen, status_guide
 
 CONFIRM = ("Проверьте сумму, назначение и пометку. «Получить ссылку» создаёт счёт в LIFE PAY. "
            "Нажмите один раз. Если ответа нет, проверьте этот же счёт.")
@@ -65,6 +65,10 @@ def directory(bot, actor, topic):
         pages["share"] = ("Как отправить ссылку", SHARE_QR if hasattr(staff, "roles") else SHARE)
     if issuer or all_orders:
         listing = "Все счета" if all_orders else "Мои счета"
+        if bot.chat.can_filter_managers(actor):
+            pages["order_managers"] = ("Как найти счета менеджера",
+                                       "Откройте «Все счета». При желании выберите месяц выставления. "
+                                       + ORDER_FILTER_HELP + "\n\nПри возврате из карточки сохраняются оба фильтра и страница.")
         pages["check"] = ("Как проверить оплату", f"Откройте «{listing}», выберите счёт и нажмите "
                           "«Обновить статус». Дождитесь «Оплачено». Если клиент сообщил о списании, "
                           "а оплаты нет, сначала сверьте операцию.")

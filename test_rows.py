@@ -265,6 +265,7 @@ class RowTests(unittest.TestCase):
         self.assertIn("Как выставить счёт", issuer)
         self.assertIn("Как отправить ссылку", issuer)
         self.assertIn("Как работает отчёт", issuer)
+        self.assertNotIn("Как найти счета менеджера", issuer)
         old = self.telegram(TRAINER, label="Как выставить счёт")
         self.assertIn("Получить ссылку", self.press(TRAINER, "Как выставить счёт")["text"])
         self.press(TRAINER, "К разделам помощи")
@@ -275,6 +276,8 @@ class RowTests(unittest.TestCase):
         self.assertIn("Как сверить чек", manager)
         self.assertNotIn("Как изменить доступ", manager)
         self.assertNotIn("Как отменить счёт", manager)
+        self.assertIn("Все менеджеры", self.press(MANAGER, "Как найти счета менеджера")["text"])
+        self.press(MANAGER, "К разделам помощи")
         self.assertIn("прежних Менеджеров", self.press(MANAGER, "Как считается сумма")["text"])
         owner = topics(OWNER)
         self.assertIn("Как изменить доступ", owner)
@@ -1140,7 +1143,7 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(MANAGER, label="К списку счетов"))
         self.assertIn("✅", self.button(MANAGER, "Счёт №1"))
 
-    def test_reviewer_refresh_preserves_list_month_and_page_on_retry(self):
+    def test_reviewer_refresh_preserves_manager_month_and_page_on_retry(self):
         from datetime import datetime, timezone
         from telegram_transport import TelegramAPIError
         self.now = int(datetime(2030, 11, 12, 12, tzinfo=timezone.utc).timestamp())
@@ -1150,9 +1153,15 @@ class RowTests(unittest.TestCase):
             for label in ("Новый счёт", "875 ₽", "Без пометки", "Получить ссылку"):
                 self.invoke(self.telegram(TRAINER, label=label))
         self.invoke(self.telegram(MANAGER))
-        for label in ("Все счета", "Все месяцы ▾", "Ноябрь", "Стр. 2 ›"):
+        for label in ("Все счета", "Все месяцы ▾", "Ноябрь", "Все менеджеры ▾", "Дарья (9)", "Стр. 2 ›"):
             self.invoke(self.telegram(MANAGER, label=label))
+        self.press(MANAGER, "❓ Помощь")
+        self.press(MANAGER, "К списку счетов")
+        self.assertIn("Дарья ▾", str(self.api.last(MANAGER)["reply_markup"]))
         self.invoke(self.telegram(MANAGER, label=self.button(MANAGER, "Счёт №1")))
+        self.assertIn("Менеджер · Дарья", self.api.last(MANAGER)["text"])
+        self.press(MANAGER, "❓ Помощь")
+        self.press(MANAGER, "К счёту")
         self.now += 60
         self.provider.paid.add("1")
         event = self.telegram(MANAGER, label="Обновить статус")
@@ -1167,6 +1176,7 @@ class RowTests(unittest.TestCase):
         listing = self.api.last(MANAGER)
         self.assertIn("9–9 из 9", listing["text"])
         self.assertIn("Ноябрь 2030 ▾", str(listing["reply_markup"]))
+        self.assertIn("Дарья ▾", str(listing["reply_markup"]))
         self.assertIn("✅", self.button(MANAGER, "Счёт №1"))
 
     def test_retried_order_lists_show_expiry_and_keep_working_buttons(self):

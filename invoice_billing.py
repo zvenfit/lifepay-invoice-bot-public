@@ -240,15 +240,37 @@ class RowBilling:
         for owner in ("all", order["trainer"]):
             self.db.put("orders", owner, sequence(2**63 - oid), brief)
 
-    def orders(self, actor, *, limit=None):
+    def orders(self, actor, *, limit=None, issuer_id=None):
         owner = "all" if self.can_view_all(actor) else actor
+        if issuer_id is not None:
+            if not self.can_view_all(actor) or type(issuer_id) is not int or not 0 < issuer_id < 2**52:
+                raise Denied()
+            owner = issuer_id
         return [r for _, r in self.db.scan("orders", owner, limit=limit)]
 
-    def order_page(self, actor, month=None, page=0):
-        rows = self.orders(actor)
+    def _orders_in_month(self, actor, month, issuer_id=None):
+        rows = self.orders(actor, issuer_id=issuer_id)
         if month is not None:
             start, end = month_bounds(month)
             rows = [r for r in rows if start <= (r["issued_at"] or r["created_at"] or r["drafted_at"] or 0) < end]
+        return rows
+
+    def order_managers(self, actor, month, page, selected):
+        if not self.can_view_all(actor):
+            raise Denied()
+        rows = self._orders_in_month(actor, month)
+        counts = Counter(dict.fromkeys(self.staff.issuers, 0))
+        counts.update(row["trainer"] for row in rows)
+        if selected is not None:
+            # Keep a former author selectable after switching to an empty month.
+            counts.setdefault(selected, 0)
+        page, pages, window = page_bounds(page, len(counts), ORDER_PAGE_SIZE)
+        members = list(counts)[window]
+        self.db.prefetch(*(key("access", "former", uid) for uid in members if uid not in self.staff.issuers))
+        return page, pages, len(rows), [(uid, self.staff.order_label(uid), counts[uid]) for uid in members]
+
+    def order_page(self, actor, month=None, page=0, *, issuer_id=None):
+        rows = self._orders_in_month(actor, month, issuer_id)
         page, pages, window = page_bounds(page, len(rows), ORDER_PAGE_SIZE)
         return dict(rows=rows[window], page=page, pages=pages, count=len(rows))
 

@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from billing import Denied, rubles
-from chat import (CANCEL_LABEL, CONFIRM_LABEL, HELP, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, AccessRequired,
+from chat import (CANCEL_LABEL, CONFIRM_LABEL, HELP, LIST_ORIGIN_KEYS, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, AccessRequired,
                   access_request, button, field, screen)
 from database import connection
 from telegram_help import FIELD_HELP, help_button, help_screen
@@ -27,7 +27,7 @@ PRICE_FORM_ACTIONS = ("price", "invoice_price")
 CONFIRM_ACTIONS = ("confirm", "confirm_invoice")
 CARD_VERSION = "card-v2:"
 CARD_BUTTONS = {CONFIRM_LABEL, CANCEL_LABEL, *RECEIPT_LABELS.values()}
-ORDER_OPEN_KEYS = ("order_id", "paid_attempt_id", "list_page", "list_month")
+ORDER_OPEN_KEYS = ("order_id", "paid_attempt_id", *LIST_ORIGIN_KEYS)
 STAFF_ACTIONS = {"employees", "staff_role", "staff_preview", "staff_change"}
 ACTIONS = {*STAFF_ACTIONS, "home", "new", "approved_issue", "choices", "price", "orders", "open", "confirm", "copy", "cancel_bill",
            "report", "pick_month", "pick_year", "issuer_access", "set_issuer", "manual_receipt", "reconcile_payment", "simulate_paid"}
@@ -605,7 +605,7 @@ class TelegramBot:
             if order:
                 ref = {"order_id": order["id"]}
                 if result.get("local_refresh"):
-                    ref.update({k: params[k] for k in ("list_month", "list_page") if k in params})
+                    ref.update({k: params[k] for k in LIST_ORIGIN_KEYS if k in params})
                 if result.get("paid_attempt_id") is not None:
                     ref["paid_attempt_id"] = result["paid_attempt_id"]
                 result["_gate"] = ["open", ref]
@@ -621,7 +621,7 @@ class TelegramBot:
             if result["buttons"] and result["buttons"][-1]["action"] == "orders":
                 result["buttons"][-1] = [result["buttons"][-1], MENU]
             if result.get("order_mark") or result.get("cancel_target"):
-                back = {**ref, **{k: params[k] for k in ("list_month", "list_page") if k in params}}
+                back = {**ref, **{k: params[k] for k in LIST_ORIGIN_KEYS if k in params}}
                 if self.chat.can_reconcile(actor):
                     back["own_link"] = bool(result["_offer_link"])
                 problem = result.get("cancel_pending") or order.get("state") in ("failed", "review", "unknown")

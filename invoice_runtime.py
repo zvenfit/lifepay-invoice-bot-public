@@ -9,7 +9,7 @@ import time
 
 from billing import Billing, Denied
 from employees import CONTROL, vacant, remember_start, upgrade_roster
-from chat import Chat, CANCEL_LABEL, CANCEL_OFFER_LABEL, CONFIRM_LABEL, AccessRequired, access_request
+from chat import Chat, CANCEL_LABEL, CANCEL_OFFER_LABEL, CONFIRM_LABEL, LIST_ORIGIN_KEYS, AccessRequired, access_request
 from cloud_state import StateBusy, StateUnavailable, retry_state_change, state_time_remaining
 from invoice_billing import RowBilling, sequence
 from invoice_store import TABLES, key
@@ -372,7 +372,7 @@ class Runtime:
                         record["issued_attempt"] = b.effect["attempt"]
                     if spec:
                         record["list_origin"] = {k: v for k, v in spec["params"].items()
-                                                 if k in ("list_month", "list_page")}
+                                                 if k in LIST_ORIGIN_KEYS}
             record["pending"] = bool(payload or b.effect)
             if payload:
                 record["payload"] = payload

@@ -15,6 +15,10 @@ CANCEL_OFFER_LABEL = "Отменить счёт"
 CANCEL_LABEL = "Подтвердить отмену"
 REPORT_LABEL = "Отчёт за месяц"
 HELP = "❓ Помощь"
+LIST_ORIGIN_KEYS = ("list_month", "list_page", "list_issuer_id")
+ORDER_FILTER_HELP = ("Нажмите «Все менеджеры ▾» и выберите имя. В скобках указано число счетов с любым статусом "
+                     "за выбранный период. Чтобы снова увидеть всех за тот же период, нажмите на имя "
+                     "и выберите «Все менеджеры». В карточке счёта указан его автор.")
 REPORT_GUIDE = ("Выберите месяц оплаты по Москве. В списке видны и неоплаченные счета. "
                 "«Обновить» перечитывает данные бота без запроса в LIFE PAY.")
 TOTAL_GUIDE = ("В итог входят подтверждённые оплаты по ссылкам основного Менеджера. "
@@ -80,6 +84,9 @@ class Chat:
         if hasattr(self.b, "can_view_all"):
             return self.b.can_view_all(actor)
         return actor == self.b.staff.admin
+
+    def can_filter_managers(self, actor):
+        return hasattr(self.b.staff, "roles") and self.can_view_all(actor)
 
     def can_reconcile(self, actor):
         if hasattr(self.b, "can_reconcile"):
@@ -196,15 +203,21 @@ class Chat:
         if action == "orders" or order_picker:
             if not self.can_view_all(actor) and not issuer:
                 raise Denied("Нет доступа к счетам")
+            if ("issuer_id" in p or "manager_page" in p) and not self.can_filter_managers(actor):
+                raise Denied()
             if order_picker:
                 return self.period_picker(action, p, target="orders")
+            if "manager_page" in p:
+                return self.order_manager_picker(actor, p)
             if p.get("legend") is True:
                 title = "Все счета" if self.can_view_all(actor) else "Мои счета"
+                back = {k: p[k] for k in ("month", "page", "issuer_id") if k in p}
                 return screen("Помощь · " + title, [
-                    "Выберите месяц выставления вверху списка. Чтобы снять фильтр, выберите «Все месяцы».",
+                    "Выберите месяц выставления вверху списка. «Все месяцы» снимает фильтр по месяцу.",
+                    *([ORDER_FILTER_HELP] if self.can_filter_managers(actor) else []),
                     "Откройте счёт, чтобы узнать подробности и проверить статус.", "", status_guide(ORDER_MARKS)],
-                              [button("К списку счетов", "orders", {k: p[k] for k in ("month", "page") if k in p})])
-            return self.order_list(actor, p.get("month"), p.get("page", 0))
+                              [button("К списку счетов", "orders", back)])
+            return self.order_list(actor, p.get("month"), p.get("page", 0), p.get("issuer_id"))
         if action == "new":
             return self.choices(actor, self.b.draft(actor, request_key=update.get("request_key")))
         if action == "approved_issue":
@@ -274,7 +287,7 @@ class Chat:
                 raise Denied("Выставление ссылок отключено")
             target = p.get("cancel_target") if action == "open" else None
             result = self.order_screen(actor, order_id, paid_attempt_id=paid_attempt_id, cancel_target=target)
-            origin = {key: p[key] for key in ("list_month", "list_page") if key in p}
+            origin = {key: p[key] for key in LIST_ORIGIN_KEYS if key in p}
             for option in result["buttons"]:
                 if option["action"] == "orders":
                     option["params"].update({k.removeprefix("list_"): v for k, v in origin.items()})
@@ -394,7 +407,7 @@ class Chat:
         if type(year) is not int or not 1 <= year <= 9999:
             raise ValueError("Некорректный год")
         is_orders = target == "orders"
-        filters = {"issuer_id": params["issuer_id"]} if not is_orders and "issuer_id" in params else {}
+        filters = {"issuer_id": params["issuer_id"]} if "issuer_id" in params else {}
         origin = {**filters, "page": params.get("page", 0)}
         if not is_orders or "month" in params:
             origin["month"] = month
@@ -405,7 +418,7 @@ class Chat:
             part = "года" if action == "pick_year" else "месяца"
             return screen("Выбор " + part, [
                 f"Здесь выбирают период {scope}. Сначала выберите год, затем месяц.",
-                "«Все месяцы» снимает фильтр списка." if is_orders else
+                "«Все месяцы» снимает только фильтр по месяцу." if is_orders else
                 "Если счёт выставили в одном месяце, а оплатили в другом, сумма войдёт в месяц оплаты."],
                 [button("К выбору " + part, action, {k: v for k, v in params.items() if k != "legend"})])
         if action == "pick_month":
@@ -415,7 +428,7 @@ class Chat:
                 choices.append(button(label, target, {**filters, "month":period}, selected=period == origin.get("month")))
             controls = [button("Изменить год", "pick_year", calendar)]
             if is_orders and "month" in origin:
-                controls.append(button("Все месяцы", "orders"))
+                controls.append(button("Все месяцы", "orders", filters))
             controls.append(button(HELP, action, {**calendar, "legend": True}))
             controls.append(button("К списку счетов" if is_orders else "К отчёту", target, origin))
             title = "Месяц выставления" if is_orders else "Месяц отчёта"
@@ -435,14 +448,36 @@ class Chat:
         controls.append(button("К месяцам", "pick_month", calendar))
         return screen("Год выставления" if is_orders else "Год отчёта", [], choices + controls, period_choices=len(choices))
 
-    def order_list(self, actor, month, page):
-        result = self.b.order_page(actor, month, page)
+    def order_manager_picker(self, actor, params):
+        month, selected = params.get("month"), params.get("issuer_id")
+        page, pages, total, members = self.b.order_managers(actor, month, params["manager_page"], selected)
+        period = {"month": month} if month else {}
+        origin = {k: v for k, v in params.items() if k != "manager_page"}
+        options = []
+        for uid, name, count in [(None, "Все менеджеры", total), *members]:
+            label = ("✓ " if uid == selected else "") + f"{name} ({count})"
+            target = {**period, "issuer_id": uid} if uid is not None else period
+            options.append(button(label, "orders", target))
+        if pages > 1:
+            options.append([button(label, "orders", {**origin, "manager_page": dest})
+                            for label, dest in ((f"‹ Стр. {page}", page-1), (f"Стр. {page+2} ›", page+1))
+                            if 0 <= dest < pages])
+        options.append(button("‹ Назад", "orders", origin))
+        return screen("Выберите менеджера", ["В скобках — число счетов за выбранный период."],
+                      options, order_list=True)
+
+    def order_list(self, actor, month, page, issuer_id=None):
+        scope = {"issuer_id": issuer_id} if issuer_id is not None else {}
+        result = self.b.order_page(actor, month, page, **scope)
         page, count = result["page"], result["count"]
-        filters = {"month": month} if month else {}
+        filters = {**scope, **({"month": month} if month else {})}
         location = {**filters, "page": page}
         period = f"{MONTHS[int(month[5:])-1]} {month[:4]}" if month else "Все месяцы"
         options = [button(f"{period} ▾", "pick_month", {**location, "scope": "orders"})]
-        origin = {"list_page": page, **({"list_month": month} if month else {})}
+        if self.can_filter_managers(actor):
+            name = self.b.staff.order_label(issuer_id) if issuer_id is not None else "Все менеджеры"
+            options.append(button(f"{name} ▾", "orders", {**location, "manager_page": 0}))
+        origin = {"list_" + k: v for k, v in location.items()}
         now = self.b.clock()
         for row in result["rows"]:
             options.append(order_button(row, now, origin))
@@ -484,6 +519,8 @@ class Chat:
         mark = status_mark(a, now) if a else ORDER_MARKS["draft"]
         status = mark[1] if a else STATE["draft"]
         lines = [] if status == ORDER_MARKS["expired"][1] else ["Оплата: " + status]
+        if self.can_filter_managers(actor):
+            lines.append("Менеджер · " + self.b.staff.order_label(order["trainer"]))
         if a and a.get("cancel_requested") and state in ("review", "unknown"):
             lines.append("Отмена не подтверждена. Обновите статус перед дальнейшими действиями.")
         if order["note"]:
