@@ -74,6 +74,14 @@ class Employees:
         row = self.issuers.get(uid) or self.db.get("access", "former", uid)
         return issuer_label(dict(row, id=uid)) if row else f"ID {uid}"
 
+    def order_label(self, uid):
+        row = self.issuers.get(uid)
+        if row:
+            name = row["name"][:32]
+            if not any(other != uid and r["name"][:32] == name for other, r in self.issuers.items()):
+                return name
+        return self.report_label(uid)
+
     def grant(self, actor):
         if actor == self.owner:
             return "owner"
