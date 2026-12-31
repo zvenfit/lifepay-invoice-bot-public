@@ -536,7 +536,7 @@ class DemoAcceptance(unittest.TestCase):
         self.assertEqual(self.act(TRAINER,"open",order_id=a["id"])["order"]["state"],"waiting")
         paid = self.act(TRAINER,"open",order_id=b["id"])
         self.assertIn("Оплата: Оплачено",paid["text"])
-        self.assertIn("Чек: Требует сверки",paid["text"])
+        self.assertNotIn("чек", str(paid["text"]).lower())
         self.status(b,15,notify=False)
         self.act(SIM,"webhook",number=b["number"])
         self.tick()
@@ -645,7 +645,7 @@ Chat(b).handle({"user_id": TRAINER, "chat_id": TRAINER, "chat_type": "private", 
         self.tick(360)
         self.assertEqual(self.act(TRAINER,"open",order_id=a["id"])["order"]["state"],"paid")
 
-    def test_receipts_manual_and_verified_synthetic_events(self):
+    def test_verified_synthetic_receipt_events(self):
         a,b = self.invoice(),self.invoice()
         self.status(a,10,"2026-11-28T12:30")
         ref, number = a["id"],a["number"]
@@ -660,8 +660,9 @@ Chat(b).handle({"user_id": TRAINER, "chat_id": TRAINER, "chat_type": "private", 
         self.act(SIM,"receipt_event",**{**valid,"status":"fail","fiscal_data":None})
         self.assertEqual(self.act(TRAINER,"open",order_id=ref)["order"]["receipt"],"problem")
         self.assertTrue(self.act(OWNER,"report")["report"].endswith("340 ₽"))
-        self.act(ADMIN,"manual_receipt",order_id=ref,result="manual_ok")
-        self.assertEqual(self.act(TRAINER,"open",order_id=ref)["order"]["receipt"],"manual_ok")
+        with self.assertRaises(Denied):
+            self.act(ADMIN,"manual_receipt",order_id=ref,result="manual_ok")
+        self.assertEqual(self.act(TRAINER,"open",order_id=ref)["order"]["receipt"],"problem")
 
         self.act(SIM,"receipt_event",**{k:v for k,v in valid.items() if k != "number"})
         self.act(SIM,"receipt_event",**valid)
@@ -685,7 +686,7 @@ Chat(b).handle({"user_id": TRAINER, "chat_id": TRAINER, "chat_type": "private", 
         self.status(c,10,"2026-11-28T12:30")
         self.assertEqual(self.act(TRAINER,"open",order_id=c["id"])["order"]["receipt"],"printed")
 
-    def test_each_of_two_paid_attempts_has_its_own_manual_receipt(self):
+    def test_both_paid_attempts_remain_accessible_by_payment_number(self):
         first = self.invoice()
         self.status(first, 30, notify=False)
         self.tick()
@@ -698,14 +699,10 @@ Chat(b).handle({"user_id": TRAINER, "chat_id": TRAINER, "chat_type": "private", 
 
         latest = self.act(ADMIN, "open", order_id=first["id"])
         self.assertEqual(latest["order"]["number"], second["number"])
-        earlier = self.press(ADMIN, next(b for b in latest["buttons"] if b["label"] == f"Чек · {first['number']}"))
+        earlier = self.press(ADMIN, next(b for b in latest["buttons"] if b["label"] == f"Платёж · {first['number']}"))
         self.assertEqual(earlier["order"]["number"], first["number"])
-        marked = self.press(ADMIN, next(b for b in earlier["buttons"] if b["label"] == "Чек сверен"))
-        self.assertEqual(marked["order"]["receipt"], "manual_ok")
-        latest = self.act(ADMIN, "open", order_id=first["id"])
-        self.assertEqual(latest["order"]["receipt"], "pending")
-        marked = self.press(ADMIN, next(b for b in latest["buttons"] if b["label"] == "Ошибка в чеке"))
-        self.assertEqual(marked["order"]["receipt"], "problem")
+        latest = self.press(ADMIN, next(b for b in earlier["buttons"] if b["label"] == f"Платёж · {second['number']}"))
+        self.assertEqual(latest["order"]["number"], second["number"])
         self.assertTrue(self.act(OWNER, "report")["report"].endswith("680 ₽"))
 
     def test_simulated_email_separate_from_manual_delivery(self):

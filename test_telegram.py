@@ -175,10 +175,9 @@ class TelegramTest(unittest.TestCase):
         self.click(OWNER, label)
         text = self.api.last(OWNER)["text"]
         self.assertIn(f"Пометка: {note}", text)
-        for line in ("Оплата: Оплачено", "Номер LIFE PAY:", "Выставлен", "Чек: Требует сверки"):
+        for line in ("Оплата: Оплачено", "Номер LIFE PAY:", "Выставлен"):
             self.assertIn(line, text)
-        self.click(OWNER, "Чек сверен")
-        self.assertIn("Чек: Проверен администратором", self.api.last(OWNER)["text"])
+        self.assertNotIn("чек", str(self.api.last(OWNER)).lower())
 
         self.click(TRAINER, "В меню")
         self.click(TRAINER, "Новый счёт")
@@ -304,36 +303,30 @@ class TelegramTest(unittest.TestCase):
         self.menu(OWNER)
         self.click(OWNER, "Все счета")
         self.click(OWNER, "✅ Счёт №1 · 340 ₽")
-        self.click(OWNER, "Чек · 1")
+        self.click(OWNER, "Платёж · 1")
         self.click(OWNER, "Сверить дату платежа")
         self.click(OWNER, "‹ Назад")
         self.assertIn("Номер LIFE PAY: 1", self.api.last(OWNER)["text"])
-        self.click(OWNER, "Чек сверен")
-        with connection(self.db_path) as db:
-            self.assertEqual([tuple(row) for row in db.execute("SELECT number,receipt FROM attempts ORDER BY id")],
-                             [("1", "manual_ok"), ("later-test", "pending")])
+        self.click(OWNER, "Платёж · later-test")
+        self.assertIn("Номер LIFE PAY: later-test", self.api.last(OWNER)["text"])
 
-    def test_legacy_receipt_button_opens_paid_attempt_before_marking(self):
-        invoice = InvoiceSettings((375,), "Учебная услуга " + "Я" * 1500)
-        self.restart(invoice=invoice)
-        self.bill(TRAINER, amount=375)
-        self.provider.paid.add(str(self.provider.creations[0][1]))
+    def test_old_receipt_button_is_stale_after_restart(self):
+        self.bill(TRAINER)
+        self.provider.paid.add("1")
         self.billing.sync()
         self.menu(OWNER)
-        self.click(OWNER, "Все счета")
-        self.click(OWNER, "✅ Счёт №1 · 375 ₽")
-        old_button = self.button_key(OWNER, "Чек сверен")
+        old_button = self.button_key(OWNER, "Все счета")
+        spec = {"action": "manual_receipt", "presented": "card-v2:",
+                "params": {"order_id": 1, "attempt_id": 1, "previous_receipt": "card-v2:pending",
+                           "result": "problem"}}
         with connection(self.tg_path, write=True) as db:
-            spec = json.loads(db.execute("SELECT spec FROM telegram_buttons WHERE token=?", (old_button,)).fetchone()[0])
-            spec["params"]["previous_receipt"] = "pending"
             db.execute("UPDATE telegram_buttons SET spec=? WHERE token=?", (json.dumps(spec), old_button))
-        self.restart(invoice=invoice)
+        self.restart()
+        self.api.history.clear()
         self.bot.process_update(self.update(OWNER, button_key=old_button))
-        self.assertIn("Чек: Требует сверки", self.api.last(OWNER)["text"])
-        self.assertIn("Номер LIFE PAY:", self.api.last(OWNER)["text"])
-        self.assertNotEqual(self.button_key(OWNER, "Чек сверен"), old_button)
-        self.click(OWNER, "Чек сверен")
-        self.assertIn("Чек: Проверен администратором", self.api.last(OWNER)["text"])
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+        self.assertIn("устарела", self.api.history[0][1]["text"])
+        self.assertEqual(self.billing.details(OWNER, 1)[1][0]["receipt"], "pending")
 
     def test_large_prices_reconcile_and_sum_exactly(self):
         amount = (2**63 - 1) // 100
@@ -731,11 +724,11 @@ class TelegramTest(unittest.TestCase):
         self.send(OWNER, "2026-11-28 17:00:30+03:00")
         _, attempts = self.billing.details(OWNER, 1)
         self.assertEqual(attempts[0]["paid_at"], int(self.now - 30))
-        self.click(OWNER, "Чек сверен")
         self.menu(TRAINER)
         self.click(TRAINER, "Мои счета")
         self.click(TRAINER, self.first_bill(TRAINER))
-        self.assertIn("Чек: Проверен администратором", self.api.last(TRAINER)["text"])
+        self.assertIn("Оплата 28.11.2026", self.api.last(TRAINER)["text"])
+        self.assertNotIn("чек", self.api.last(TRAINER)["text"].lower())
 
     def prepare_interrupted_confirmation(self):
         self.menu(TRAINER)

@@ -1,13 +1,16 @@
 """Production row runtime, offline. The same scenarios also run against local YDB."""
 from contextlib import contextmanager
 from types import SimpleNamespace
-from cloud_state import StateUnavailable, StateBusy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import RLock
 import time
 import unittest
 from unittest.mock import ANY, patch
 
 import test_cloud as old
+from cloud_state import StateUnavailable, StateBusy, restore_pair, snapshot_pair
+from database import connection
 from test_telegram import OWNER, TRAINER, MANAGER, OTHER
 from invoice_store import UnitOfWork
 from invoice_runtime import run_event
@@ -62,7 +65,7 @@ class RowTests(unittest.TestCase):
         def staffed(db):
             control = db.get("control", "runtime")
             control["employees"] = {"issuer": dict(revision=1, members=[dict(id=TRAINER, name="Дарья", revision=1)]),
-                                    "supervisor": dict(id=MANAGER, name="Лев", revision=1)}
+                                    "supervisor": dict(revision=1, members=[dict(id=MANAGER, name="Лев", revision=1)])}
             db.put("control", "runtime", "", control)
         self.store.transact(staffed, time.monotonic() + 10)
 
@@ -76,11 +79,11 @@ class RowTests(unittest.TestCase):
             self.register(user)
         self.invoke(self.telegram(OWNER))
         self.press(OWNER, "Сотрудники")
-        current = self.press(OWNER, "Менеджеры" if role == "Менеджер" else role)
-        if role == "Менеджер" and " · ID " in str(current):
+        current = self.press(OWNER, "Менеджеры" if role == "Менеджер" else "Управляющие")
+        if " · ID " in str(current):
             current = self.press(OWNER, self.button(OWNER, " · ID "))
         if user:
-            label = "Добавить менеджера" if role == "Менеджер" else "Назначить по Telegram ID"
+            label = "Добавить менеджера" if role == "Менеджер" else "Добавить управляющего"
             self.press(OWNER, "Заменить сотрудника" if "Отозвать доступ" in str(current) else label)
             self.invoke(self.telegram(OWNER, text=str(user)))
         else:
@@ -273,7 +276,7 @@ class RowTests(unittest.TestCase):
         manager = topics(MANAGER)
         self.assertIn("Как работает отчёт", manager)
         self.assertNotIn("Как выставить счёт", manager)
-        self.assertIn("Как сверить чек", manager)
+        self.assertNotIn("Как сверить чек", manager)
         self.assertNotIn("Как изменить доступ", manager)
         self.assertNotIn("Как отменить счёт", manager)
         self.assertIn("Все менеджеры", self.press(MANAGER, "Как найти счета менеджера")["text"])
@@ -283,8 +286,10 @@ class RowTests(unittest.TestCase):
         self.assertIn("Как изменить доступ", owner)
         self.assertIn("Как отменить счёт", owner)
         self.assertIn("Как работает отчёт", owner)
-        self.assertIn("Как сверить чек", owner)
-        self.assertIn("Сотрудник", self.press(OWNER, "Как изменить доступ")["text"])
+        self.assertNotIn("Как сверить чек", owner)
+        access = self.press(OWNER, "Как изменить доступ")["text"]
+        self.assertIn("Сотрудник", access)
+        self.assertNotIn("чек", access.lower())
         self.staff_action()
         self.invoke(old)
         self.assertIn("Доступ выдаёт", self.api.last(TRAINER)["text"])
@@ -299,7 +304,7 @@ class RowTests(unittest.TestCase):
         self.assertIn("сумму", self.press(TRAINER, "❓ Помощь")["text"])
         self.press(TRAINER, "К выбору суммы")
         self.press(TRAINER, "875 ₽")
-        self.assertIn("сверяющий", self.press(TRAINER, "❓ Помощь")["text"])
+        self.assertIn("управляющие", self.press(TRAINER, "❓ Помощь")["text"])
         self.assertIn("875 ₽", self.press(TRAINER, "‹ Назад")["text"])
         self.invoke(self.telegram(TRAINER, text="Занятие утром"))
         first = self.telegram(TRAINER, label="Получить ссылку")
@@ -353,6 +358,11 @@ class RowTests(unittest.TestCase):
             self.assertIn("Нужна сверка", self.api.last(TRAINER)["text"])
             guide = self.press(TRAINER, "Что делать?")
             self.assertIn("Не выставляйте счёт повторно", guide["text"])
+            self.assertIn("управляющему", guide["text"])
+            self.invoke(self.telegram(OWNER))
+            self.press(OWNER, "Все счета")
+            self.press(OWNER, self.button(OWNER, "Счёт №1"))
+            self.assertIn("LIFE PAY", self.press(OWNER, "Что делать?")["text"])
             self.assertNotIn("Получить ссылку", str(self.press(TRAINER, "К счёту")))
             self.invoke(event)
             self.assertEqual(create.call_count, 1)
@@ -413,7 +423,7 @@ class RowTests(unittest.TestCase):
     def test_delayed_help_back_cannot_replace_the_opposite_access_prompt(self):
         from telegram_transport import TelegramAPIError
         self.invoke(self.telegram(OWNER))
-        for label in ("Сотрудники", "Управляющий", "Заменить сотрудника", "❓ Помощь"):
+        for label in ("Сотрудники", "Управляющие", f"Лев · ID {MANAGER}", "Заменить сотрудника", "❓ Помощь"):
             self.press(OWNER, label)
         old = self.telegram(OWNER, label="‹ Назад")
         self.api.failure = TelegramAPIError(503)
@@ -463,7 +473,9 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OWNER))
         self.press(OWNER, "Все счета")
         self.press(OWNER, self.button(OWNER, "Счёт №1"))
-        self.assertIn("Чек сверен", self.press(OWNER, "❓ Помощь")["text"])
+        help_text = self.press(OWNER, "❓ Помощь")["text"]
+        self.assertIn("Сверить дату платежа", help_text)
+        self.assertNotIn("чек", help_text.lower())
         self.press(OWNER, "К счёту")
         self.press(OWNER, "Сверить дату платежа")
         self.assertIn("сумму", self.press(OWNER, "❓ Помощь")["text"])
@@ -671,7 +683,7 @@ class RowTests(unittest.TestCase):
             cancel.assert_not_called()
         self.assertIn("Оплачено", self.api.last(OWNER)["text"])
         self.assertNotIn("Отменить счёт", str(self.api.last(OWNER)))
-        self.assertIn("Чек сверен", str(self.api.last(OWNER)))
+        self.assertNotIn("чек", str(self.api.last(OWNER)).lower())
 
     def test_replacement_issuer_sees_payment_that_wins_the_cancel_race(self):
         self.settings["issuance_paused"] = False
@@ -962,7 +974,7 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OTHER))
         for label in ("Новый счёт", "875 ₽"):
             self.invoke(self.telegram(OTHER, label=label))
-        self.assertIn("Пометку увидят владелец и сверяющий.", self.api.last(OTHER)["text"])
+        self.assertIn("владелец и управляющие", self.api.last(OTHER)["text"])
         self.invoke(self.telegram(OTHER, text="Утро"))
 
         for actor, menu in ((OTHER, "Мои счета"), (OWNER, "Все счета"), (MANAGER, "Все счета")):
@@ -1138,7 +1150,7 @@ class RowTests(unittest.TestCase):
             status.assert_called_once_with("1")
         reply = self.api.last(MANAGER)
         self.assertIn("Оплачено", reply["text"])
-        self.assertIn("Чек сверен", str(reply["reply_markup"]))
+        self.assertNotIn("чек", str(reply).lower())
         self.assertNotIn("Обновить статус", str(reply))
         self.invoke(self.telegram(MANAGER, label="К списку счетов"))
         self.assertIn("✅", self.button(MANAGER, "Счёт №1"))
@@ -1297,12 +1309,13 @@ class RowTests(unittest.TestCase):
         case.invoke({"messages": [{"event_metadata": {"event_type": old.TIMER}}]})
         case.settings["issuance_paused"] = True
         case.invoke(case.telegram(OWNER))
-        case.invoke(case.telegram(OWNER, label="Все счета"))
-        paid = next(b["text"] for r in case.api.last(OWNER)["reply_markup"]["inline_keyboard"]
-                    for b in r if "Счёт №1" in b["text"])
-        case.invoke(case.telegram(OWNER, label=paid))
-        case.invoke(case.telegram(OWNER, label="Чек сверен"))
-        case.invoke(case.telegram(OWNER))
+        # Exercise migration of a historical mark without exposing a write command.
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            restore_pair(root, case.state.data)
+            with connection(root / "billing.sqlite3", write=True) as db:
+                db.execute("UPDATE attempts SET receipt='manual_ok' WHERE number='1'")
+            case.state.data = snapshot_pair(root)
         case.invoke(case.telegram(OWNER, label="Кто может выставлять ссылки"))
         disable = next(b["text"] for r in case.api.last(OWNER)["reply_markup"]["inline_keyboard"]
                        for b in r if "Отключить" in b["text"])
@@ -1346,7 +1359,10 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OWNER))
         self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
-        self.assertIn("Чек сверен", self.api.last(OWNER)["text"])
+        self.assertIn("Оплачено", self.api.last(OWNER)["text"])
+        self.assertNotIn("чек", str(self.api.last(OWNER)).lower())
+        attempt = self.store.transact(lambda db: db.scan("attempts", 1)[0][1], time.monotonic() + 10)
+        self.assertEqual(attempt["receipt"], "manual_ok")
         self.invoke(self.telegram(OWNER))
         self.invoke(self.telegram(OWNER, label="Отчёт за месяц"))
         self.assertIn("875 ₽", self.api.last(OWNER)["text"])
@@ -1504,7 +1520,7 @@ class RowTests(unittest.TestCase):
         self.assertIn("Номер LIFE PAY: 1", self.api.last(OWNER)["text"])
         self.assertEqual(len(self.provider.creations), 1)
 
-    def test_paid_manual_receipt_and_manager_report(self):
+    def test_paid_bill_ignores_old_receipt_button_and_counts_in_report(self):
         self.invoke(self.confirmation())
         self.provider.paid.add("1")
         self.now += 60
@@ -1514,12 +1530,30 @@ class RowTests(unittest.TestCase):
         self.invoke(self.telegram(OWNER))
         self.invoke(self.telegram(OWNER, label="Все счета"))
         self.invoke(self.telegram(OWNER, label=self.button(OWNER, "Счёт №1")))
-        self.assertIn("Требует сверки", self.api.last(OWNER)["text"])
-        stale = self.telegram(OWNER, label="Ошибка в чеке")
-        self.invoke(self.telegram(OWNER, label="Чек сверен"))
-        self.assertIn("Чек сверен", self.api.last(OWNER)["text"])
+        card = self.api.last(OWNER)
+        # A previously delivered button can stay in Telegram after an upgrade.
+        stale = self.telegram(OWNER, label="К списку счетов")
+        token = stale["callback_query"]["data"]
+
+        def old_button(db):
+            row = db.get("buttons", OWNER, token)
+            row["spec"] = {"action": "manual_receipt", "presented": "card-v2:",
+                           "params": {"order_id": 1, "attempt_id": 1, "previous_receipt": "card-v2:pending",
+                                      "result": "manual_ok"}}
+            db.put("buttons", OWNER, token, row)
+        self.store.transact(old_button, time.monotonic() + 10)
+        stale["callback_query"]["message"]["message_id"] = 16
+        self.press(OWNER, "Сверить дату платежа")
+        self.api.history.clear()
         self.invoke(stale)
-        self.assertIn("не выполнено", self.api.last(OWNER)["text"])
+        self.assertEqual([method for method, _ in self.api.history], ["answerCallbackQuery"])
+        self.assertIn("устарела", self.api.history[0][1]["text"])
+        self.invoke(self.telegram(OWNER, text="875"))
+        self.assertIn("часовым поясом", self.api.last(OWNER)["text"])
+        attempt = self.store.transact(lambda db: db.scan("attempts", 1)[0][1], time.monotonic() + 10)
+        self.assertEqual(attempt["receipt"], "pending")
+        self.assertIn("Оплачено", card["text"])
+        self.assertNotIn("чек", str(card).lower())
         self.invoke(self.telegram(MANAGER))
         self.invoke(self.telegram(MANAGER, label="Отчёт за месяц"))
         self.assertIn("875 ₽", self.api.last(MANAGER)["text"])
