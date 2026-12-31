@@ -41,21 +41,18 @@ class EmployeeTests(unittest.TestCase):
     def access(self, role):
         self.send(OWNER)
         self.send(OWNER, "Сотрудники")
-        return self.send(OWNER, "Менеджеры" if role == "Менеджер" else role)
+        return self.send(OWNER, {"Менеджер": "Менеджеры", "Управляющий": "Управляющие"}.get(role, role))
 
     def nominate(self, role, user, name="Ирина"):
         self.send(user, name=name)
         section = self.access(role)
-        if role == "Менеджер":
-            people = [b["text"] for r in section["reply_markup"]["inline_keyboard"] for b in r if " · ID " in b["text"]]
-            if people:
-                previous, = people
-                self.send(OWNER, previous)
-                self.send(OWNER, "Заменить сотрудника")
-            else:
-                self.send(OWNER, "Добавить менеджера")
+        people = [b["text"] for r in section["reply_markup"]["inline_keyboard"] for b in r if " · ID " in b["text"]]
+        if people:
+            previous, = people
+            self.send(OWNER, previous)
+            self.send(OWNER, "Заменить сотрудника")
         else:
-            self.send(OWNER, "Заменить сотрудника" if "Отозвать доступ" in str(section) else "Назначить по Telegram ID")
+            self.send(OWNER, "Добавить менеджера" if role == "Менеджер" else "Добавить управляющего")
         return self.send(OWNER, text=str(user))
 
     def assign(self, role, user, name="Ирина"):
@@ -101,6 +98,75 @@ class EmployeeTests(unittest.TestCase):
         self.assertIn("Все счета", str(self.send(MANAGER)))
         self.assertEqual(len(self.provider.creations), 2)
 
+    def test_paused_upgrade_keeps_supervisor_and_rejects_untargeted_replacement(self):
+        self.assign("Менеджер", TRAINER)
+        self.assign("Управляющий", MANAGER, "Тимур")
+        self.send(MANAGER)
+        report = self.event(MANAGER, "Отчёт за месяц")
+        self.nominate("Управляющий", OTHER, "Кира")
+        replace = self.event(OWNER, "Подтвердить назначение")
+
+        def previous_release(db):
+            control = db.get(*CONTROL)
+            control["schema"] = 3
+            control["employees"]["supervisor"] = {"id": MANAGER, "name": "Тимур", "revision": 1}
+            db.put(*CONTROL, control)
+            key = ("buttons", OWNER, replace["callback_query"]["data"])
+            button = db.get(*key)
+            del button["spec"]["params"]["target"]
+            db.put(*key, button)
+            return control
+
+        before = self.transaction(previous_release)
+        version = "c"*32
+        with patch.dict(self.settings, issuance_paused=False), self.assertRaises(StateUnavailable):
+            self.invoke({"operation": "health"}, version)
+        health = self.invoke({"operation": "health"}, version)
+        self.assertEqual(self.transaction(lambda db: db.get(*CONTROL)), before)
+        self.invoke({"operation": "activate", "previous": health["active"],
+                     "generation": health["generation"]}, version)
+        self.version = version
+        self.invoke(replace)
+        self.assertIn("Доступ выдаёт", self.send(OTHER)["text"])
+        self.invoke(report)
+        self.assertIn("По менеджерам", str(self.api.last(MANAGER)))
+        self.assertIn(f"Тимур · ID {MANAGER}", str(self.access("Управляющие")))
+        self.assertIn("Мои счета", str(self.send(TRAINER)))
+
+    def test_supervisors_share_review_access_and_revoke_independently(self):
+        self.open_issuing()
+        self.assign("Менеджер", TRAINER)
+        self.issue(TRAINER)
+        self.assign("Управляющий", MANAGER, "Тимур")
+        self.send(MANAGER)
+        existing = self.event(MANAGER, "Все счета")
+
+        self.send(OTHER, name="Кира")
+        self.access("Управляющие")
+        self.send(OWNER, "Добавить управляющего")
+        preview = self.send(OWNER, text=str(OTHER))
+        self.assertNotIn("Доступ потеряет", preview["text"])
+        self.send(OWNER, "Подтвердить назначение")
+        self.invoke(existing)
+        self.assertIn("Счёт №1", str(self.api.last(MANAGER)))
+        for actor in (MANAGER, OTHER):
+            menu = self.send(actor)
+            self.assertNotIn("Новый счёт", str(menu))
+            self.assertNotIn("Сотрудники", str(menu))
+            self.assertIn("По менеджерам", str(self.send(actor, "Отчёт за месяц")))
+            self.send(actor)
+            self.assertIn("Счёт №1", str(self.send(actor, "Все счета")))
+
+        choice = self.event(OTHER, "Все менеджеры ▾")
+        self.access("Управляющие")
+        self.send(OWNER, f"Тимур · ID {MANAGER}")
+        self.send(OWNER, "Отозвать доступ")
+        self.send(OWNER, "Подтвердить отзыв")
+        self.assertIn("Доступ выдаёт", self.send(MANAGER)["text"])
+        self.invoke(choice)
+        self.assertIn("Ирина (1)", str(self.api.last(OTHER)))
+        self.assertIn("Мои счета", str(self.send(TRAINER)))
+
     def test_employee_opens_current_role_from_original_access_button(self):
         self.open_issuing()
         for role, actor, allowed, denied in (
@@ -110,7 +176,7 @@ class EmployeeTests(unittest.TestCase):
                 guest = self.send(actor)
                 self.assertIn("После назначения роли нажмите «Проверить доступ»", guest["text"])
                 self.access(role)
-                self.send(OWNER, "Добавить менеджера" if role == "Менеджер" else "Назначить по Telegram ID")
+                self.send(OWNER, "Добавить менеджера" if role == "Менеджер" else "Добавить управляющего")
                 self.send(OWNER, text=str(actor))
                 self.send(OWNER, "Подтвердить назначение")
                 self.assertIs(self.api.last(actor), guest)
@@ -182,6 +248,7 @@ class EmployeeTests(unittest.TestCase):
         self.invoke(old_confirm)
         self.assertFalse(self.provider.creations)
         self.access("Управляющий")
+        self.send(OWNER, f"Тимур · ID {MANAGER}")
         self.send(OWNER, "Отозвать доступ")
         self.send(OWNER, "Подтвердить отзыв")
         self.assertIn("Доступ выдаёт", self.send(MANAGER)["text"])
@@ -252,6 +319,7 @@ class EmployeeTests(unittest.TestCase):
         self.send(MANAGER, f"Кира · ID {OTHER} ▾")
         old_choice = self.event(MANAGER, f"Кира · ID {TRAINER} (1)")
         self.access("Управляющий")
+        self.send(OWNER, f"Ирина · ID {MANAGER}")
         self.send(OWNER, "Отозвать доступ")
         self.send(OWNER, "Подтвердить отзыв")
         self.invoke(old_choice)
@@ -350,8 +418,9 @@ class EmployeeTests(unittest.TestCase):
             listing = self.send(actor, "Все счета")
             first = next(b["text"] for r in listing["reply_markup"]["inline_keyboard"]
                          for b in r if "Счёт №1" in b["text"])
-            self.assertIn("Чек сверен", str(self.send(actor, first)))
-        self.assertIn("Чек сверен", self.send(MANAGER, "Чек сверен")["text"])
+            card = self.send(actor, first)
+            self.assertIn("Оплачено", card["text"])
+            self.assertNotIn("чек", str(card).lower())
         self.assertEqual(len(self.provider.creations), 2)
 
     def transaction(self, fn):
@@ -367,7 +436,7 @@ class EmployeeTests(unittest.TestCase):
             self.invoke({"operation": "health"})
         self.assign("Менеджер", TRAINER)
         data = self.transaction(lambda db: db.get(*CONTROL))
-        data["employees"]["supervisor"] = data["employees"]["issuer"]["members"][0]
+        data["employees"]["supervisor"] = data["employees"]["issuer"]
         self.transaction(lambda db: db.put(*CONTROL, data))
         with self.assertRaises(StateUnavailable):
             self.send(TRAINER)
@@ -375,7 +444,7 @@ class EmployeeTests(unittest.TestCase):
     def test_conflicts_private_start_and_confirmation_bound_to_employee(self):
         self.assign("Менеджер", TRAINER)
         self.access("Управляющий")
-        self.send(OWNER, "Назначить по Telegram ID")
+        self.send(OWNER, "Добавить управляющего")
         for value in (str(OWNER), str(TRAINER)):
             self.assertIn("уже есть роль", self.send(OWNER, text=value)["text"])
         self.assertIn("только цифры", self.send(OWNER, text="@club")["text"])
@@ -393,7 +462,7 @@ class EmployeeTests(unittest.TestCase):
         self.assertNotIn(str(OTHER), str(self.api.last(OWNER)))
         self.now += 2 * 86400
         self.access("Управляющий")
-        self.send(OWNER, "Назначить по Telegram ID")
+        self.send(OWNER, "Добавить управляющего")
         self.assertIn("/start", self.send(OWNER, text=str(OTHER))["text"])
         self.assertNotIn("Подтвердить", str(self.api.last(OWNER)))
 

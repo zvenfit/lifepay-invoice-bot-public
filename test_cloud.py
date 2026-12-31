@@ -1543,7 +1543,7 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(len(self.provider.creations), 1)
         self.assertEqual(self.stored_attempts(), [("review", None, "pending")])
 
-    def test_timer_reads_status_and_admin_marks_receipt_manually(self):
+    def test_timer_payment_reaches_card_and_report_without_manual_action(self):
         self.invoke(self.invoice_confirmation())
         self.provider.paid.add("1")
         self.now += 60
@@ -1555,8 +1555,8 @@ class CloudTest(unittest.TestCase):
         keyboard = self.api.last(OWNER)["reply_markup"]["inline_keyboard"]
         paid = next(button["text"] for row in keyboard for button in row if "Счёт №1" in button["text"])
         self.invoke(self.telegram(OWNER, label=paid))
-        self.invoke(self.telegram(OWNER, label="Чек сверен"))
-        self.assertEqual(self.stored_attempts(), [("paid", "1", "manual_ok")])
+        self.assertIn("Оплачено", self.api.last(OWNER)["text"])
+        self.assertNotIn("чек", str(self.api.last(OWNER)).lower())
         self.invoke(self.telegram(MANAGER))
         self.invoke(self.telegram(MANAGER, label="Отчёт за месяц"))
         self.assertIn("875 ₽", self.api.last(MANAGER)["text"])

@@ -60,7 +60,7 @@ class RowBilling:
         return actor in self.staff.issuers
 
     def can_reconcile(self, actor):
-        return actor is not None and actor in (self.staff.owner, self.staff.manager)
+        return actor == self.staff.owner or actor in self.staff.members["supervisor"]
 
     def require_issuer(self, actor):
         if not self.issuer_status(actor):
@@ -442,15 +442,6 @@ class RowBilling:
                 if a["receipt_document"] is not None:
                     a["receipt"] = "printed"
         self.save_attempt(self.db.get("orders", "id", oid), a)
-
-    def manual_receipt(self, actor, oid, aid, previous, result):
-        if not self.can_reconcile(actor):
-            raise Denied("Сверка доступна владельцу и Управляющему")
-        order, history = self.details(actor, oid)
-        a = next((a for a in history if a["id"] == aid and a["state"] == "paid"), None)
-        if not a or a["receipt"] != previous or result not in ("manual_ok", "problem"):
-            raise ValueError("Откройте счёт для сверки снова")
-        self.save_attempt(order, dict(a, receipt=result))
 
     def reconcile_payment(self, actor, number, amount, paid_at):
         if not self.can_reconcile(actor):

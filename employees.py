@@ -1,4 +1,4 @@
-"""One owner, multiple invoice issuers, one supervisor. Stored with the YDB control row."""
+"""One owner and independent lists of issuers and supervisors in the YDB control row."""
 import unicodedata
 
 from billing import Denied, page_bounds
@@ -7,20 +7,24 @@ from staff import validate_staff_ids
 
 
 ROLES = {"issuer": "Менеджер", "supervisor": "Управляющий"}
+TEAMS = {"issuer": "Менеджеры", "supervisor": "Управляющие"}
 CONTROL = ("control", "runtime", "")
 
 
 def vacant():
-    return {"issuer": {"revision": 0, "members": []},
-            "supervisor": {"id": None, "name": "", "revision": 0}}
+    return {role: {"revision": 0, "members": []} for role in ROLES}
 
 
-def upgrade_roster(roles):
-    """Wrap the old assignment without changing existing issuer:<revision> grants."""
-    row = roles["issuer"]
-    if row["id"] is None and row["name"] != "":
-        raise ValueError
-    return {**roles, "issuer": {"revision": row["revision"], "members": [] if row["id"] is None else [row]}}
+def upgrade_roster(roles, schema):
+    """Keep the original per-person grant and revision, including for vacant roles."""
+    result = dict(roles)
+    for role in ("issuer", "supervisor") if schema == 2 else ("supervisor",):
+        row = roles[role]
+        validate_assignment(row)
+        if set(row) != {"id", "name", "revision"}:
+            raise ValueError
+        result[role] = {"revision": row["revision"], "members": [] if row["id"] is None else [row]}
+    return result
 
 
 def validate_assignment(row):
@@ -44,35 +48,36 @@ class Employees:
         self.control = db.get(*CONTROL)
         try:
             self.roles = self.control["employees"]
-            if self.control["schema"] == 2:
-                self.roles = upgrade_roster(self.roles)
+            if self.control["schema"] in (2, 3):
+                self.roles = upgrade_roster(self.roles, self.control["schema"])
             if self.roles.keys() != ROLES.keys():
                 raise ValueError
-            team = self.roles["issuer"]
-            revision = team["revision"]
-            if (type(revision) is not int or revision < 0 or not isinstance(team["members"], list)
-                    or set(team) != {"members", "revision"}):
-                raise ValueError
-            validate_assignment(self.roles["supervisor"])
-            validate_staff_ids(None, owner, self.manager, None, allow_missing=True)
-            self.issuers = {}
-            for row in team["members"]:
-                validate_assignment(row)
-                uid = row["id"]
-                validate_staff_ids(uid, owner, self.manager, None, allow_missing=True)
-                if uid is None or uid in self.issuers or row["revision"] > revision:
+            self.members = {}
+            assigned = {owner}
+            for role, team in self.roles.items():
+                revision = team["revision"]
+                if (type(revision) is not int or revision < 0 or not isinstance(team["members"], list)
+                        or set(team) != {"members", "revision"}):
                     raise ValueError
-                self.issuers[uid] = row
+                self.members[role] = {}
+                for row in team["members"]:
+                    validate_assignment(row)
+                    uid = row["id"]
+                    validate_staff_ids(uid, owner, None, None, allow_missing=True)
+                    if uid is None or uid in assigned or row["revision"] > revision:
+                        raise ValueError
+                    assigned.add(uid)
+                    self.members[role][uid] = row
         except (ValueError, KeyError, TypeError, AttributeError):
             raise StateUnavailable("Не подтверждены роли сотрудников") from None
 
     @property
-    def manager(self):
-        return self.roles["supervisor"]["id"]
+    def issuers(self):
+        return self.members["issuer"]
 
     def report_label(self, uid):
         row = self.issuers.get(uid) or self.db.get("access", "former", uid)
-        return issuer_label(dict(row, id=uid)) if row else f"ID {uid}"
+        return employee_label(dict(row, id=uid)) if row else f"ID {uid}"
 
     def order_label(self, uid):
         row = self.issuers.get(uid)
@@ -85,22 +90,19 @@ class Employees:
     def grant(self, actor):
         if actor == self.owner:
             return "owner"
-        if actor in self.issuers:
-            return f"issuer:{self.issuers[actor]['revision']}"
-        if actor is not None and actor == self.manager:
-            return f"supervisor:{self.roles['supervisor']['revision']}"
+        for role, members in self.members.items():
+            if actor in members:
+                return f"{role}:{members[actor]['revision']}"
         return "guest"
 
     def check(self, actor, role, revision, **params):
         if (actor != self.owner or role not in ROLES or type(revision) is not int
                 or revision != self.roles[role]["revision"]):
             raise Denied("Откройте «Сотрудники» заново")
-        if role == "issuer":
-            # Old single-slot confirmations did not identify whom they would remove.
-            if "target" not in params or (params["target"] is not None and params["target"] not in self.issuers):
-                raise Denied("Выберите менеджера заново")
-            return self.issuers.get(params["target"])
-        return self.roles[role] if self.manager is not None else None
+        # Old single-slot confirmations did not identify whom they would remove.
+        if "target" not in params or (params["target"] is not None and params["target"] not in self.members[role]):
+            raise Denied("Выберите сотрудника заново")
+        return self.members[role].get(params["target"])
 
     def candidate(self, user_id):
         if type(user_id) is not int or not 0 < user_id < 2**52:
@@ -119,16 +121,14 @@ class Employees:
                 raise Denied()
         elif name != self.candidate(user_id):
             raise ValueError("Имя изменилось. Проверьте сотрудника заново.")
-        row = {"id": user_id, "name": name, "revision": revision + 1}
-        if role == "issuer":
-            if previous:
-                del self.issuers[previous["id"]]
+        members = self.members[role]
+        if previous:
+            del members[previous["id"]]
+            if role == "issuer":
                 self.db.put("access", "former", previous["id"], {"name": previous["name"]})
-            if user_id is not None:
-                self.issuers[user_id] = row
-            self.roles[role] = {"revision": revision + 1, "members": list(self.issuers.values())}
-        else:
-            self.roles[role] = row
+        if user_id is not None:
+            members[user_id] = {"id": user_id, "name": name, "revision": revision + 1}
+        self.roles[role] = {"revision": revision + 1, "members": list(members.values())}
         self.db.put(*CONTROL, dict(self.control, employees=self.roles, rollback=False))
 
 
@@ -136,7 +136,7 @@ def identity(row):
     return f"{row['name']} · ID {row['id']}"
 
 
-def issuer_label(row):
+def employee_label(row):
     return f"{row['name'][:32]} · ID {row['id']}"
 
 
@@ -151,51 +151,53 @@ def employee_screen(bot, actor, action, params):
         staff.change(actor, **params)
         action = "employees"
     if action == "employees":
-        team = list(staff.issuers.values())
-        supervisor = staff.roles["supervisor"]
-        lines = [f"Менеджеры · {len(team)}", *[identity(r) for r in team[:5]]]
-        if len(team) > 5:
-            lines.append("Все сотрудники в разделе «Менеджеры».")
-        if not team:
-            lines.append("Менеджеры не назначены.")
-        lines.extend(["", "Управляющий", identity(supervisor) if staff.manager else "Сотрудник не назначен."])
-        return screen("Сотрудники", lines, [
-            button("Менеджеры", "staff_role", {"role": "issuer"}),
-            button("Управляющий", "staff_role", {"role": "supervisor"}),
-            button("🔄 Обновить", "employees"), help_button("permissions"), button("В меню", "home")])
+        lines, buttons = [], []
+        for role, title in TEAMS.items():
+            members = list(staff.members[role].values())
+            if lines:
+                lines.append("")
+            lines.append(f"{title} · {len(members)}" if members else f"{title} не назначены.")
+            lines.extend(identity(r) for r in members[:5])
+            if len(members) > 5:
+                lines.append(f"Все сотрудники в разделе «{title}».")
+            buttons.append(button(title, "staff_role", {"role": role}))
+        buttons.extend([button("🔄 Обновить", "employees"), help_button("permissions"), button("В меню", "home")])
+        return screen("Сотрудники", lines, buttons)
 
     role = params["role"]
     title = ROLES[role]
     ref = {"role": role, "revision": staff.roles[role]["revision"]}
-    if role == "issuer":
-        if action == "staff_role" and "target" not in params:
-            members = list(staff.issuers.values())
-            page, pages, window = page_bounds(params.get("staff_page", 0), len(members), 8)
-            buttons = [button(issuer_label(r), "staff_role", dict(ref, target=r["id"])) for r in members[window]]
-            if pages > 1:
-                buttons.append([button(label, "staff_role", {"role": role, "staff_page": dest})
-                                for label, dest in (("‹ Назад", page-1), ("Дальше ›", page+1)) if 0 <= dest < pages])
-            buttons.extend([button("Добавить менеджера", "staff_preview", dict(ref, target=None),
-                                   fields=[field("user_id", "Telegram ID", required=True)]),
-                            help_button("permissions", role=role), button("К сотрудникам", "employees")])
-            return screen("Менеджеры", [f"С доступом — {len(members)}." if members else "Менеджеры не назначены.",
-                                        "Каждый видит только свои счета и свой отчёт."], buttons)
-        if "target" not in params:
-            raise Denied()
-        ref["target"] = params["target"]
+    if action == "staff_role" and "target" not in params:
+        members = list(staff.members[role].values())
+        page, pages, window = page_bounds(params.get("staff_page", 0), len(members), 8)
+        buttons = [button(employee_label(r), "staff_role", dict(ref, target=r["id"])) for r in members[window]]
+        if pages > 1:
+            buttons.append([button(label, "staff_role", {"role": role, "staff_page": dest})
+                            for label, dest in (("‹ Назад", page-1), ("Дальше ›", page+1)) if 0 <= dest < pages])
+        add = "Добавить менеджера" if role == "issuer" else "Добавить управляющего"
+        buttons.extend([button(add, "staff_preview", dict(ref, target=None),
+                               fields=[field("user_id", "Telegram ID", required=True)]),
+                        help_button("permissions", role=role), button("К сотрудникам", "employees")])
+        scope = ("Каждый видит только свои счета и свой отчёт." if role == "issuer"
+                 else "Каждый видит все счета и отчёты, обновляет статусы и уточняет даты платежей.")
+        return screen(TEAMS[role], [f"С доступом — {len(members)}." if members else f"{TEAMS[role]} не назначены.",
+                                    scope], buttons)
+    if "target" not in params:
+        raise Denied()
+    ref["target"] = params["target"]
+    row = staff.check(actor, **params)
     if action == "staff_role":
-        row = staff.check(actor, **params) if role == "issuer" else staff.check(actor, **ref)
+        if not row:
+            raise Denied()
         description = ("Выставляет счета, проверяет свои оплаты и отменяет свои неоплаченные счета."
-                       if role == "issuer" else "Видит все счета и отчёты, обновляет статусы и сверяет чеки.")
-        label = "Заменить сотрудника" if row else "Назначить по Telegram ID"
-        buttons = [button(label, "staff_preview", ref, fields=[field("user_id", "Telegram ID", required=True)])]
-        if row:
-            buttons.append(button("Отозвать доступ", "staff_preview", ref))
-        back = button("К менеджерам", "staff_role", {"role": role}) if role == "issuer" else button("‹ Назад", "employees")
-        buttons.extend([help_button("permissions", role=role), back])
-        return screen(title, [identity(row) if row else "Сотрудник не назначен.", "", description], buttons)
+                       if role == "issuer" else "Видит все счета и отчёты, обновляет статусы и уточняет даты платежей.")
+        back = "К менеджерам" if role == "issuer" else "К управляющим"
+        buttons = [button("Заменить сотрудника", "staff_preview", ref,
+                          fields=[field("user_id", "Telegram ID", required=True)]),
+                   button("Отозвать доступ", "staff_preview", ref),
+                   help_button("permissions", role=role), button(back, "staff_role", {"role": role})]
+        return screen(title, [identity(row), "", description], buttons)
 
-    row = staff.check(actor, **{k: v for k, v in params.items() if k != "user_id"})
     user_id = params.get("user_id")
     if user_id is not None:
         name = staff.candidate(user_id)

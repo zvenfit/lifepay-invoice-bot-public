@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from billing import Denied, rubles
-from chat import (CANCEL_LABEL, CONFIRM_LABEL, HELP, LIST_ORIGIN_KEYS, RECEIPT_LABELS, RECEIPTS, REPORT_LABEL, AccessRequired,
+from chat import (CANCEL_LABEL, CONFIRM_LABEL, HELP, LIST_ORIGIN_KEYS, REPORT_LABEL, AccessRequired,
                   access_request, button, field, screen)
 from database import connection
 from telegram_help import FIELD_HELP, help_button, help_screen
@@ -26,12 +26,14 @@ PAGE_SIZE = 8
 PRICE_FORM_ACTIONS = ("price", "invoice_price")
 CONFIRM_ACTIONS = ("confirm", "confirm_invoice")
 CARD_VERSION = "card-v2:"
-CARD_BUTTONS = {CONFIRM_LABEL, CANCEL_LABEL, *RECEIPT_LABELS.values()}
+CARD_BUTTONS = {CONFIRM_LABEL, CANCEL_LABEL}
 ORDER_OPEN_KEYS = ("order_id", "paid_attempt_id", *LIST_ORIGIN_KEYS)
 STAFF_ACTIONS = {"employees", "staff_role", "staff_preview", "staff_change"}
 ACTIONS = {*STAFF_ACTIONS, "home", "new", "approved_issue", "choices", "price", "orders", "open", "confirm", "copy", "cancel_bill",
-           "report", "pick_month", "pick_year", "issuer_access", "set_issuer", "manual_receipt", "reconcile_payment", "simulate_paid"}
-ONE_SHOT = {"staff_change", "staff_preview", "new", "approved_issue", *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS, "set_issuer", "manual_receipt", "reconcile_payment",
+           "report", "pick_month", "pick_year", "issuer_access", "set_issuer", "reconcile_payment", "simulate_paid"}
+BUTTON_ACTIONS = {*ACTIONS, *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS, "check_access",
+                  "help", "field_help", "field_back", "field_skip", "field_cancel"}
+ONE_SHOT = {"staff_change", "staff_preview", "new", "approved_issue", *PRICE_FORM_ACTIONS, *CONFIRM_ACTIONS, "set_issuer", "reconcile_payment",
             "field_skip", "field_cancel", "simulate_paid", "cancel_bill"}
 MENU = button("В меню", "home")
 
@@ -130,14 +132,18 @@ class TelegramBot:
 
     @staticmethod
     def active_button(db, actor, button_key, now):
-        return db.execute("""SELECT spec FROM telegram_buttons WHERE ? = token AND actor=?
-                             AND expires_at>? AND used=0""", (button_key, actor, now)).fetchone()
+        row = db.execute("""SELECT spec FROM telegram_buttons WHERE ? = token AND actor=?
+                            AND expires_at>? AND used=0""", (button_key, actor, now)).fetchone()
+        if row:
+            spec = json.loads(row["spec"])
+            if spec["action"] in BUTTON_ACTIONS:
+                return spec
 
     @staticmethod
     def deferred_ack(db, actor, query_id, active):
         ack = {"callback_query_id": query_id}
         if active:
-            return ack if json.loads(active["spec"])["action"] == "report" else None
+            return ack if active["action"] == "report" else None
         # The button may expire while Telegram retries an already accepted report.
         previous = db.execute("""SELECT reply, rejected.update_id AS rejected_id FROM telegram_updates
                                  LEFT JOIN telegram_rejected_callbacks AS rejected USING(update_id)
@@ -185,8 +191,7 @@ class TelegramBot:
             if previous is not None:
                 reply_id, reply = previous
             else:
-                row = self.active_button(db, actor, button_key, now) if query_id else None
-                spec = json.loads(row["spec"]) if row else None
+                spec = self.active_button(db, actor, button_key, now) if query_id else None
                 if (spec and spec["action"] == "report" and spec["params"].keys() == {"month"}
                         and legacy_report_menu(update, button_key)):
                     spec["params"] = {}
@@ -202,7 +207,7 @@ class TelegramBot:
                 if spec and spec["action"] in ONE_SHOT:
                     db.execute("UPDATE telegram_buttons SET used=1 WHERE ? = token", (button_key,))
                 db.execute("INSERT INTO telegram_updates VALUES(?,?,?,?)", (uid, query_id, now, reply))
-                if query_id and row is None:
+                if query_id and spec is None:
                     db.execute("INSERT INTO telegram_rejected_callbacks (update_id) VALUES(?)", (uid,))
                 reply_id = uid
         if reply:
@@ -250,7 +255,7 @@ class TelegramBot:
                 scope, params = gate
                 if offer_link or scope == "copy":
                     allow_confirmation = self.refresh_payment_card(payload, actor, params)
-                elif scope in ("report", "help"):
+                elif scope in ("report", "help") or (scope == "open" and needs_admin):
                     replacement = self.screen_for(actor, scope, params, None)
                 else:
                     self.call_chat(actor, scope, params)
@@ -293,10 +298,9 @@ class TelegramBot:
                 label = option.get("text")
                 if label in CARD_BUTTONS:
                     token = option.get("callback_data")
-                    active = self.active_button(db, actor, token, self.clock())
-                    if not active:
+                    spec = self.active_button(db, actor, token, self.clock())
+                    if not spec:
                         continue
-                    spec = json.loads(active["spec"])
                     if spec.get("card_digest") != digest or (label == CONFIRM_LABEL and not allow_confirmation):
                         db.execute("UPDATE telegram_buttons SET used=1 WHERE token=? AND actor=?", (token, actor))
                         continue
@@ -461,13 +465,6 @@ class TelegramBot:
                     ref = {key: params[key] for key in ORDER_OPEN_KEYS if key in params}
                     return self.screen_for(actor, "open", ref, button_key)
                 params = {**params, "generation": int(generation)}
-            if action == "manual_receipt":
-                quote = params.get("previous_receipt")
-                previous = quote.removeprefix(CARD_VERSION) if isinstance(quote, str) else ""
-                if spec.get("presented") != CARD_VERSION or quote == previous or previous not in RECEIPTS:
-                    ref = {"order_id": params.get("order_id"), "paid_attempt_id": params.get("attempt_id")}
-                    return self.screen_for(actor, "open", ref, button_key)
-                params = {**params, "previous_receipt": previous}
             if spec.get("fields"):
                 self.check_form_access(actor, action, params)
                 form = {"id": button_key, "action": action, "params": params,
@@ -525,9 +522,10 @@ class TelegramBot:
         lines = [error] if error else []
         if action == "reconcile_payment":
             lines.append("Номер LIFE PAY — " + params["number"])
+        visibility = ("Пометку увидят владелец и управляющие." if hasattr(self.chat.b.staff, "roles")
+                      else "Пометку увидят владелец и сверяющий.")
         lines.append({
-            "note": ("Введите пометку о занятии до 80 символов или нажмите «Без пометки».\n"
-                     "Пометку увидят владелец и сверяющий."),
+            "note": "Введите пометку о занятии до 80 символов или нажмите «Без пометки».\n" + visibility,
             "user_id": "Введите числовой Telegram ID сотрудника. Его можно узнать командой /start.",
             "amount": "Введите сумму в рублях, например 340.00.",
             "paid_at": "Введите дату и время из истории платежей с часовым поясом, например 2026-11-28 14:30:00+03:00.",
@@ -542,6 +540,8 @@ class TelegramBot:
         context = dict(_admin=action == "reconcile_payment", _gate=gate, _prompt=self.prompt_ref(form))
         if form.get("help"):
             title, text = FIELD_HELP[field["key"]]
+            if field["key"] == "note":
+                text = text.format(visibility=visibility)
             if action == "staff_preview":
                 from telegram_help import STAFF_ID_HELP
                 text = STAFF_ID_HELP
@@ -600,7 +600,7 @@ class TelegramBot:
         key = f"tg:{self.bot_id}:{button_key}" if action == "new" else None
         result = self.call_chat(actor, action, params, request_key=key)
         if action in ("new", "approved_issue", "price", "choices", "confirm", "open", "copy",
-                      "manual_receipt", "reconcile_payment", "simulate_paid", "cancel_bill"):
+                      "reconcile_payment", "simulate_paid", "cancel_bill"):
             order = result.get("order")
             if order:
                 ref = {"order_id": order["id"]}
@@ -671,7 +671,7 @@ class TelegramBot:
         for entry in options:
             row = [entry] if isinstance(entry, dict) else entry
             rendered = [self.render_button(db, actor, option, now, digest) for option in row
-                        if option["action"] in ACTIONS | {"help", "field_help", "field_back", "field_skip", "field_cancel"}]
+                        if option["action"] in BUTTON_ACTIONS]
             if rendered:
                 keyboard.append(rendered)
         if result.get("copy_id"):
@@ -716,10 +716,8 @@ class TelegramBot:
         elif action == "confirm":
             # Keep the action recognizable to /cancel in previous versions. Their issuance guard expects an integer.
             params = {**params, "generation": CARD_VERSION + str(params["generation"])}
-        elif action == "manual_receipt":
-            params = {**params, "previous_receipt": CARD_VERSION + params["previous_receipt"]}
         spec = {"action": action, "params": params, "fields": fields}
-        if action in ("confirm", "manual_receipt", "cancel_bill"):
+        if action in ("confirm", "cancel_bill"):
             spec["card_digest"] = digest
         return spec
 

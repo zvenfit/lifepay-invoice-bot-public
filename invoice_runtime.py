@@ -15,7 +15,7 @@ from invoice_billing import RowBilling, sequence
 from invoice_store import TABLES, key
 from payment_qr import payment_photo
 from pilot import Config, account_fingerprint
-from telegram_bot import (TelegramBot, BUTTON_TTL, FORM_TTL, UPDATE_RETENTION, ONE_SHOT, CONFIRM_ACTIONS,
+from telegram_bot import (TelegramBot, BUTTON_TTL, FORM_TTL, UPDATE_RETENTION, ONE_SHOT, BUTTON_ACTIONS, CONFIRM_ACTIONS,
                           PRICE_FORM_ACTIONS, STALE_BUTTON_HINT, CARD_BUTTONS, CARD_VERSION, price_buttons,
                           private_event, update_number)
 from telegram_timing import telegram_request
@@ -98,7 +98,7 @@ class Runtime:
 
     def check(self, db, *, live=True):
         control = db.get(*CONTROL)
-        if not control or control["binding"] != self.binding or control["schema"] != 3:
+        if not control or control["binding"] != self.binding or control["schema"] != 4:
             raise StateUnavailable("Не подтверждена привязка рабочей базы")
         if live and (control["active"] != self.release or control["mode"] != mode(self.config)):
             raise StateUnavailable("Версия не активна")
@@ -122,7 +122,7 @@ class Runtime:
                                   self.finish_deadline, retryable=self.store.retryable)
 
     def initial_control(self):
-        return {"binding": self.binding, "schema": 3, "employees": vacant(), "active": self.release, "mode": "paused",
+        return {"binding": self.binding, "schema": 4, "employees": vacant(), "active": self.release, "mode": "paused",
                 "generation": secrets.token_hex(16)}
 
     def initialize(self, db):
@@ -154,9 +154,9 @@ class Runtime:
             for name in ("order", "attempt"):
                 RowBilling.read_counter(db, name)
             return control
-        if control and control.get("schema") == 2:
+        if control and control.get("schema") in (2, 3):
             if mode(self.config) != "paused" or control["binding"] != self.binding:
-                raise StateUnavailable("Для перехода на несколько менеджеров нужна пауза и прежний владелец")
+                raise StateUnavailable("Для перехода на списки сотрудников нужна пауза и прежний владелец")
         else:
             control = self.check(db, live=False)
         b = RowBilling(db, self.config, self.clock)
@@ -183,8 +183,8 @@ class Runtime:
                 raise StateBusy("Дождитесь завершения обработки чатов")
         if control["schema"] == 1:
             control = dict(self.initial_control(), legacy_trainer=control["binding"][1])
-        elif control["schema"] == 2:
-            control = dict(control, schema=3, employees=upgrade_roster(control["employees"]))
+        elif control["schema"] in (2, 3):
+            control = dict(control, schema=4, employees=upgrade_roster(control["employees"], control["schema"]))
         db.put(*CONTROL, dict(control, active=self.release, mode=mode(self.config),
                               generation=secrets.token_hex(16), rollback=False))
 
@@ -339,6 +339,8 @@ class Runtime:
             else:
                 button_row = db.get(*button) if callback else None
                 spec = button_row["spec"] if button_row and button_row["expires_at"] > now else None
+                if spec and spec["action"] not in BUTTON_ACTIONS:
+                    spec = None
                 changed = bool(spec and button_row.get("grant") != b.staff.grant(actor))
                 if changed:
                     spec = None
@@ -418,7 +420,7 @@ class Runtime:
                 action, params = gate
                 result = bot.screen_for(actor, action, params, None)
                 # The roster can keep its headcount while names, IDs and action revisions change.
-                roster = action == "staff_role" and params.get("role") == "issuer" and "target" not in params
+                roster = action == "staff_role" and "target" not in params
                 if "_order_list" in payload or (roster and "_prompt" not in payload):
                     return bot.render(db, actor, payload["message_id"], result, self.clock())
                 if (action in ("report", "help", "employees", "staff_role") and "_prompt" not in payload
@@ -455,8 +457,9 @@ class Runtime:
             if saved.get("_admin") and not bot.chat.b.can_reconcile(actor):
                 raise Denied()
             current = bot.screen_for(actor, "open", params, None)
-            # The author may have issued the bill between preparing this draft and delivery.
-            if saved.get("_local_refresh") and not current.get("local_refresh"):
+            # Refresh drafts issued while waiting and paid cards queued by older versions.
+            if ((saved.get("_local_refresh") and not current.get("local_refresh"))
+                    or (current.get("order", {}).get("state") == "paid" and bot.screen_changed(current, saved))):
                 saved = bot.render(db, actor, saved["message_id"], current, self.clock())
                 payload = self.outgoing(saved)
             payload["text"] = bot.message_text(current)

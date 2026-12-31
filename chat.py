@@ -8,8 +8,6 @@ from database import connection
 from simulator import FAULTS, MOSCOW, payment_time
 from telegram_timing import measure
 
-RECEIPTS = {"pending":"Требует сверки", "printed":"Фискализация подтверждена",
-            "manual_ok":"Проверен администратором", "problem":"Требует исправления"}
 CONFIRM_LABEL = "Получить ссылку"
 CANCEL_OFFER_LABEL = "Отменить счёт"
 CANCEL_LABEL = "Подтвердить отмену"
@@ -24,7 +22,6 @@ REPORT_GUIDE = ("Выберите месяц оплаты по Москве. В 
 TOTAL_GUIDE = ("В итог входят подтверждённые оплаты по ссылкам основного Менеджера. "
                "Каждый платёж учитывается один раз за месяц оплаты по Москве. "
                "Оплаты по ссылкам дополнительных сотрудников в итог не входят.")
-RECEIPT_LABELS = {"manual_ok": "Чек сверен", "problem": "Ошибка в чеке"}
 ACCESS_HINT = "Доступ выдаёт владелец ZvenFit."
 DELIVERY = {"manual":"Ручная отправка", "queued":"Передано имитатору почты",
             "delivered":"Имитатор подтвердил доставку"}
@@ -94,8 +91,9 @@ class Chat:
         return actor == self.b.staff.admin
 
     def can_report(self, actor):
-        return actor in (self.b.staff.owner, self.b.staff.manager) or (
-            hasattr(self.b.staff, "roles") and self.b.issuer_status(actor))
+        if hasattr(self.b.staff, "roles"):
+            return self.can_reconcile(actor) or self.b.issuer_status(actor)
+        return actor in (self.b.staff.owner, self.b.staff.manager)
 
     def report_guide(self, actor):
         if not hasattr(self.b.staff, "roles"):
@@ -136,7 +134,7 @@ class Chat:
             raise ValueError("Некорректная команда")
         issuer = self.b.issuer_status(actor)
         staff = self.b.staff
-        separate_role = (actor in (staff.owner, staff.manager) or self.can_reconcile(actor)) or (self.b.browser_demo and actor == SIM)
+        separate_role = self.can_report(actor) or self.can_reconcile(actor) or (self.b.browser_demo and actor == SIM)
         if not issuer and not separate_role:
             if self.b.browser_demo and action == "home" and (actor in self.role_names() or issuer is False):
                 return access_request(actor)
@@ -222,11 +220,11 @@ class Chat:
             return self.choices(actor, self.b.draft(actor, request_key=update.get("request_key")))
         if action == "approved_issue":
             return self.order_screen(actor, self.b.approved_order(actor, p.get("reference")))
-        if action in ("price","text","open","confirm","cancel_bill","copy","choices","manual_receipt",
+        if action in ("price","text","open","confirm","cancel_bill","copy","choices",
                       "attach","release","mock_email","reconcile_payment","simulate_paid"):
             if not self.b.browser_demo and action in ("attach", "release", "mock_email"):
                 raise Denied("Действие имитатора недоступно")
-            if action in ("manual_receipt","attach","release","mock_email","reconcile_payment","simulate_paid"):
+            if action in ("attach","release","mock_email","reconcile_payment","simulate_paid"):
                 if not self.can_reconcile(actor):
                     raise Denied("Нет доступа к сверке")
             elif action in ("open", "cancel_bill"):
@@ -272,14 +270,8 @@ class Chat:
                         or paid["paid_at"] is not None):
                     raise Denied("Сверка даты недоступна для этого счёта")
                 self.b.reconcile_payment(actor, paid["number"], p.get("amount"), p.get("paid_at"))
-            if action in ("manual_receipt","mock_email"):
-                if action == "manual_receipt" and hasattr(self.b, "manual_receipt"):
-                    self.b.manual_receipt(actor, order_id, need_id(p.get("attempt_id")),
-                                          p.get("previous_receipt"), p.get("result"))
-                else:
-                    self.admin_action(order_id,action,p)
-                if action == "manual_receipt":
-                    paid_attempt_id = p.get("attempt_id")
+            if action == "mock_email":
+                self.mock_email(order_id)
             if action == "open" and order["amount"] is None:
                 if issuer and order["trainer"] == actor:
                     self.b.require_issuance()
@@ -533,9 +525,8 @@ class Chat:
                 lines.append(f"Код статуса: {a['code']}")
             if now >= a["expires"] and state != "paid":
                 lines.append("Срок ссылки истёк. Проверьте результат оплаты.")
-            if state=="paid" or a["receipt"]!="pending":
-                lines.append("Чек сверен" if a["receipt"] == "manual_ok" and hasattr(self.b.staff, "roles")
-                             else "Чек: "+RECEIPTS[a["receipt"]])
+            if self.b.browser_demo and a["receipt"] == "printed":
+                lines.append("Фискализация подтверждена")
             if a["url"] and self.can_reconcile(actor):
                 lines.append("Ссылка: "+DELIVERY[a["delivery"]])
         if len(history)>1:
@@ -578,13 +569,10 @@ class Chat:
             if self.b.rehearsal and admin_link:
                 options.append(button("Имитировать оплату", "simulate_paid", {**ref, "number": a["number"]}))
             if state == "paid":
-                receipt_ref = {**ref,"attempt_id":a["id"],"previous_receipt":a["receipt"]}
-                options.extend(button(label, "manual_receipt", {**receipt_ref, "result": result})
-                               for result, label in RECEIPT_LABELS.items())
                 for other in paid_attempts:
                     if other["id"] != a["id"]:
                         number = other["number"] or f"попытка №{other['id']}"
-                        options.append(button(f"Чек · {number}", "open", {**ref, "paid_attempt_id": other["id"]}))
+                        options.append(button(f"Платёж · {number}", "open", {**ref, "paid_attempt_id": other["id"]}))
             elif self.b.browser_demo:
                 options.extend([button("Привязать проверенный номер","attach",{**ref, "expected_attempt_id": a["id"]},fields=[
                     field("number","Номер по истории имитатора",required=True)]),
@@ -608,8 +596,9 @@ class Chat:
         public = {"id":order_id,"amount_kopecks":order["amount"],"state":state,
                   "number":a["number"] if a else None,"can_copy":can_copy,
                   "url":a["url"] if admin_link or can_copy else None,
-                  "receipt":a["receipt"] if a else "pending",
                   "delivery":a["delivery"] if a else None}
+        if self.b.browser_demo:
+            public["receipt"] = a["receipt"] if a else "pending"
         if confirmation:
             lines.insert(0, order["description"])
         else:
@@ -618,29 +607,11 @@ class Chat:
                       order_mark=mark, cancel_pending=bool(a and a.get("cancel_requested") and state in ("review", "unknown")),
                       paid_attempt_id=paid_attempt_id, cancel_offer=target, local_refresh=local_refresh)
 
-    def admin_action(self, order_id, action, p):
-        with connection(self.b.path,write=True) as db:
-            if action=="manual_receipt":
-                if p.get("result") not in ("manual_ok","problem"):
-                    raise ValueError("Выберите результат сверки")
-                if self.b.browser_demo and "attempt_id" not in p:
-                    paid = db.execute("SELECT id FROM attempts WHERE order_id=? AND state='paid' LIMIT 2",
-                                      (order_id,)).fetchall()
-                    current = paid[0] if len(paid) == 1 else None
-                else:
-                    previous = p.get("previous_receipt")
-                    if not isinstance(previous, str) or previous not in RECEIPTS:
-                        raise ValueError("Откройте счёт для сверки снова")
-                    current = db.execute("""SELECT id FROM attempts WHERE order_id=? AND id=?
-                        AND state='paid' AND receipt=?""",
-                        (order_id, need_id(p.get("attempt_id")), previous)).fetchone()
-                if not current:
-                    raise ValueError("Данные чека изменились. Откройте счёт для сверки снова")
-                cursor = db.execute("UPDATE attempts SET receipt=? WHERE id=?", (p["result"], current["id"]))
-            else:
-                cursor = db.execute("""UPDATE attempts SET delivery=CASE WHEN delivery='manual'
-                    THEN 'queued' ELSE delivery END WHERE order_id=? AND active=1 AND url IS NOT NULL
-                    AND state='waiting' AND expires>?""", (order_id,self.b.clock()))
+    def mock_email(self, order_id):
+        with connection(self.b.path, write=True) as db:
+            cursor = db.execute("""UPDATE attempts SET delivery=CASE WHEN delivery='manual'
+                THEN 'queued' ELSE delivery END WHERE order_id=? AND active=1 AND url IS NOT NULL
+                AND state='waiting' AND expires>?""", (order_id, self.b.clock()))
             if not cursor.rowcount:
                 raise ValueError("Действие недоступно в этом состоянии")
 

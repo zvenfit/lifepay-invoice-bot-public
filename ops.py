@@ -160,15 +160,13 @@ def health(directory, minimum_free, maximum_backup_age):
     if shutil.disk_usage(directory).free < minimum_free * 2**20:
         problems.append("Мало свободного места на диске")
     with readonly(directory / "billing.sqlite3") as db:
-        disputes, receipts, dates = db.execute("""SELECT
+        disputes, dates = db.execute("""SELECT
             COUNT(CASE WHEN active=1 AND (state='unknown' OR (state='review' AND
                 (url IS NULL OR code IS NULL OR code NOT IN (0,15)))) THEN 1 END),
-            COUNT(CASE WHEN state='paid' AND (receipt='problem' OR (receipt='pending'
-                AND confirmed_at<=?)) THEN 1 END),
             COUNT(CASE WHEN state='paid' AND paid_at IS NULL THEN 1 END)
-            FROM attempts""", (now - 86400,)).fetchone()
-    if disputes or receipts:
-        problems.append(f"На сверке счетов: {disputes}. Чеков с ошибкой или ожидающих более суток: {receipts}")
+            FROM attempts""").fetchone()
+    if disputes:
+        problems.append(f"На сверке счетов: {disputes}")
     print(f"Оплаты с неуточнённой датой: {dates}")
     for problem in problems:
         print(problem, file=sys.stderr)
